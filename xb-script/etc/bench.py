@@ -63,7 +63,7 @@ MIRI_CONFIGS = [MIRI]
 # `cargo bsan` sets `BSAN_SYMBOLIZER` for the processes it runs, but test
 # binaries are copied out and run directly, so without this an error's stack
 # trace has no source locations.
-SYMBOLIZER = "/root/.rustup/toolchains/bsan/bin/llvm-symbolizer"
+SYMBOLIZER = "/root/.rustup/toolchains/borsan/bin/llvm-symbolizer"
 
 # BorrowSanitizer configurations.
 BSAN_CONFIGS = [

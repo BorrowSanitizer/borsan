@@ -16,9 +16,12 @@
 using namespace __sanitizer;
 
 extern "C" SANITIZER_INTERFACE_ATTRIBUTE SANITIZER_WEAK_ATTRIBUTE const char *
+__borsan_default_options();
+
+extern "C" SANITIZER_INTERFACE_ATTRIBUTE SANITIZER_WEAK_ATTRIBUTE const char *
 __bsan_default_options();
 
-namespace __bsan {
+namespace __borsan {
 
 Flags bsan_flags_dont_use_directly; // use via flags().
 
@@ -82,8 +85,8 @@ static void InitializeDefaultFlags() {
   bsan_parser.ParseString(bsan_compile_def);
 
   // Override from user-specified string.
-  const char *bsan_default_options = __bsan_default_options();
-  bsan_parser.ParseString(bsan_default_options);
+  bsan_parser.ParseString(__bsan_default_options());
+  bsan_parser.ParseString(__borsan_default_options());
 
   // Override from command line.
   bsan_parser.ParseStringFromEnv("BSAN_OPTIONS");
@@ -104,35 +107,39 @@ void InitializeFlags(SharedSanitizerFlags &shared) {
   ProcessFlags();
 
 #if SANITIZER_WINDOWS
-  // On Windows, weak symbols (such as the `__bsan_default_options` function)
+  // On Windows, weak symbols (such as the `__borsan_default_options` function)
   // are emulated by having the user program register which weak functions are
   // defined. The BSAN DLL will initialize flags prior to user module
-  // initialization, so __bsan_default_options will not point to the user
+  // initialization, so __borsan_default_options will not point to the user
   // definition yet. We still want to ensure we capture when options are passed
   // via
-  // __bsan_default_options, so we add a callback to be run
+  // __borsan_default_options, so we add a callback to be run
   // when it is registered with the runtime.
 
   AddRegisterWeakFunctionCallback(
-      reinterpret_cast<uptr>(__bsan_default_options), []() {
+      reinterpret_cast<uptr>(__borsan_default_options), []() {
         // We call `InitializeDefaultFlags` again, instead of just parsing
-        // `__bsan_default_options` directly, to ensure that flags set through
-        // `BSAN_OPTS` take precedence over those set through
-        // `__bsan_default_options`.
+        // `__borsan_default_options` directly, to ensure that flags set through
+        // `BSAN_OPTIONS` take precedence over those set through
+        // `__borsan_default_options`.
         InitializeDefaultFlags();
         ProcessFlags();
         ApplyFlags();
       });
 #endif
 
-#define COPY_FLAG(name) (shared.name = __bsan::flags()->name)
+#define COPY_FLAG(name) (shared.name = __borsan::flags()->name)
   COPY_FLAG(node_debug_info);
   COPY_FLAG(tree_gc_min_nodes);
   COPY_FLAG(max_compacted_children);
   COPY_FLAG(wildcard);
 }
 
-} // namespace __bsan
+} // namespace __borsan
+
+SANITIZER_INTERFACE_WEAK_DEF(const char *, __borsan_default_options, void) {
+  return "";
+}
 
 SANITIZER_INTERFACE_WEAK_DEF(const char *, __bsan_default_options, void) {
   return "";

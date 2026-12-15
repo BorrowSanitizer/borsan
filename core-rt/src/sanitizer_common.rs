@@ -8,7 +8,7 @@ use core::{fmt, ptr, slice};
 use crate::errors::{ErrorFormatContext, UBInfo};
 
 /// Thread-local slot for a boxed `(UBInfo, Span)` set by `errors::Report::report` and
-/// consumed by `__bsan_format_pending_ub` once the C++ side has captured the
+/// consumed by `__borsan_format_pending_ub` once the C++ side has captured the
 /// stack and located the first user-code frame.
 #[thread_local]
 pub(crate) static PENDING_ERROR: UnsafeCell<*mut (UBInfo, Span)> =
@@ -112,7 +112,7 @@ impl Bridge {
         let mut line: u32 = 0;
         let mut column: u32 = 0;
         let ok = unsafe {
-            __bsan_symbolize_pc(pc, buf.as_mut_ptr(), buf.len(), &raw mut line, &raw mut column)
+            __borsan_symbolize_pc(pc, buf.as_mut_ptr(), buf.len(), &raw mut line, &raw mut column)
         };
         if ok != 0 {
             let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
@@ -164,14 +164,15 @@ impl Bridge {
         let mut buf_size: usize = 0;
 
         unsafe {
-            let bytes_read = __bsan_read_file(c_path.as_ptr(), &raw mut buf_ptr, &raw mut buf_size);
+            let bytes_read =
+                __borsan_read_file(c_path.as_ptr(), &raw mut buf_ptr, &raw mut buf_size);
             if bytes_read == 0 {
                 return None;
             }
 
             let bytes = slice::from_raw_parts(buf_ptr as *const u8, bytes_read);
             let result = String::from_utf8_lossy(bytes).into_owned();
-            __bsan_free_buffer(buf_ptr, buf_size);
+            __borsan_free_buffer(buf_ptr, buf_size);
             Some(result)
         }
     }
@@ -188,10 +189,10 @@ impl Bridge {
 unsafe extern "C" {
     /// Tree-node visits accumulated on this thread since the last GC.
     #[thread_local]
-    pub unsafe static mut __bsan_visits_since_gc: usize;
+    pub unsafe static mut __borsan_visits_since_gc: usize;
 
     /// Symbolize a single PC into "file:line:column" and returns 1 on success.
-    fn __bsan_symbolize_pc(
+    fn __borsan_symbolize_pc(
         pc: usize,
         file_buf: *mut u8,
         file_buf_len: usize,
@@ -200,21 +201,21 @@ unsafe extern "C" {
     ) -> i32;
 
     /// Reads the source line from a file into the provided buffer.
-    fn __bsan_read_file(
+    fn __borsan_read_file(
         path: *const c_char,
         file_buf: *mut *mut c_char,
         file_buf_size: *mut usize,
     ) -> usize;
 
-    /// Free the buffer allocated by `__bsan_read_file``
-    fn __bsan_free_buffer(buf: *mut c_char, size: usize);
-    fn __bsan_abort() -> !;
+    /// Free the buffer allocated by `__borsan_read_file``
+    fn __borsan_free_buffer(buf: *mut c_char, size: usize);
+    fn __borsan_abort() -> !;
 }
 
 /// Called from the `HANDLE_ERROR` C++ macro after the stack trace has been
 /// captured and the first user-code frame PC has been located.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __bsan_format_pending_ub(user_frame_pc: usize) {
+pub unsafe extern "C" fn __borsan_format_pending_ub(user_frame_pc: usize) {
     let ptr = unsafe { *PENDING_ERROR.get() };
     if ptr.is_null() {
         return;

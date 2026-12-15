@@ -201,7 +201,7 @@ impl Node {
 }
 
 /// Counts the tree nodes visited during a single access. When dropped,
-/// the total is added to this thread's `__bsan_visits_since_gc`, which
+/// the total is added to this thread's `__borsan_visits_since_gc`, which
 /// the `llvm-rt` runtime uses to decide when to request a GC.
 #[derive(Debug, Default)]
 pub struct VisitCounter(Cell<u32>);
@@ -221,8 +221,9 @@ impl Drop for VisitCounter {
         let visits = self.0.get();
         if visits != 0 {
             unsafe {
-                crate::sanitizer_common::__bsan_visits_since_gc =
-                    crate::sanitizer_common::__bsan_visits_since_gc.saturating_add(visits as usize);
+                crate::sanitizer_common::__borsan_visits_since_gc =
+                    crate::sanitizer_common::__borsan_visits_since_gc
+                        .saturating_add(visits as usize);
             }
         }
     }

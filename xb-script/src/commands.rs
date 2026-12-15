@@ -130,27 +130,25 @@ impl Command {
         let pass = env.build_artifact(LlvmPass, args)?;
         let pass = pass.to_str().unwrap();
         let opt = env.target_binary("opt");
-        cmdq!(env.sh, "{opt} --load-pass-plugin={pass} -passes=bsan {args...}").run()?;
+        cmdq!(env.sh, "{opt} --load-pass-plugin={pass} -passes=borsan {args...}").run()?;
         Ok(())
     }
 
     fn inst(env: &mut BsanEnv, file: String, debug: bool, args: &[String]) -> Result<()> {
         env.in_mode(Mode::Release, |env| {
             let plugin = env.build_artifact(LlvmPass, &[])?;
-            let rust_runtime = if debug {
-                env.build_artifact(BsanRt, &["--features".to_string(), "debug".to_string()])?
+            let runtime = if debug {
+                env.build_artifact(BorSanRt, &["--features".to_string(), "debug".to_string()])?
             } else {
-                env.build_artifact(BsanRt, &[])?
+                env.build_artifact(BorSanRt, &[])?
             };
 
-            let llvm_runtime = env.build_artifact(LlvmRt, &[])?;
             let cargo_bsan = env.build_artifact(CargoBsan, &[])?;
             let sysroot_dir = path!(&env.target_dir / "sysroot");
 
             let env_guards = vec![
                 env.sh.push_env("BSAN_PLUGIN", &plugin),
-                env.sh.push_env("BSAN_RT_RUST", &rust_runtime),
-                env.sh.push_env("BSAN_RT_LLVM", &llvm_runtime),
+                env.sh.push_env("BSAN_RT", &runtime),
                 env.sh.push_env("BSAN_SYSROOT", &sysroot_dir),
             ];
 
@@ -291,19 +289,17 @@ fn run_tests(env: &mut BsanEnv, config: TestConfig<'_>) -> Result<(), anyhow::Er
         // We want release mode to ensure a reasonable level of performance, but
         // we also want debug assertions enabled, too. We also enable consistency
         // checks for the wildcard tracking data structure.
-        let rust_runtime = env.with_flags("RUSTFLAGS", &["-Cdebug-assertions=on"], |env| {
+        let runtime = env.with_flags("RUSTFLAGS", &["-Cdebug-assertions=on"], |env| {
             env.build_artifact(
-                BsanRt,
+                BorSanRt,
                 &["--features".to_string(), "expensive-consistency-checks".to_string()],
             )
         })?;
-        let llvm_runtime = env.build_artifact(LlvmRt, args)?;
 
         let pass = env.build_artifact(LlvmPass, args)?;
         let symbolizer = env.sysroot_binary("llvm-symbolizer");
 
-        env_guards.push(env.sh.push_env("BSAN_RT_RUST", &rust_runtime));
-        env_guards.push(env.sh.push_env("BSAN_RT_LLVM", &llvm_runtime));
+        env_guards.push(env.sh.push_env("BSAN_RT", &runtime));
 
         env_guards.push(env.sh.push_env("BSAN_PLUGIN", &pass));
         env_guards.push(env.sh.push_env("BSAN_SYMBOLIZER", &symbolizer));
@@ -341,7 +337,7 @@ fn run_tests(env: &mut BsanEnv, config: TestConfig<'_>) -> Result<(), anyhow::Er
 
         let add_bless = config.bless.then_some("--bless");
         let filters = config.filters;
-        cmd!(env.sh, "cargo test -p bsan --test ui -- {add_bless...} {filters...}").run()?;
+        cmd!(env.sh, "cargo test -p borsan --test ui -- {add_bless...} {filters...}").run()?;
         Ok(())
     })?;
     Ok(())
@@ -350,8 +346,11 @@ fn run_tests(env: &mut BsanEnv, config: TestConfig<'_>) -> Result<(), anyhow::Er
 #[derive(Debug, Clone, Copy, ValueEnum)]
 #[clap(rename_all = "kebab-case")]
 pub enum Component {
+    #[value(name = "cargo-bsan")]
     CargoBsan,
-    BsanRt,
+    #[value(name = "rt")]
+    BorSanRt,
+    CoreRt,
     LlvmRt,
     LlvmPass,
 }
@@ -359,7 +358,9 @@ pub enum Component {
 #[macro_export]
 macro_rules! all_components {
     () => {
-        [Component::CargoBsan, Component::BsanRt, Component::LlvmRt, Component::LlvmPass]
+        // `CoreRt` and `LlvmRt` are built as part of `BorSanRt`, so they do not need
+        // to be included explicitly here.
+        [Component::CargoBsan, Component::BorSanRt, Component::LlvmPass]
     };
 }
 
@@ -369,7 +370,8 @@ impl Deref for Component {
     fn deref(&self) -> &Self::Target {
         match self {
             Component::CargoBsan => &CargoBsan,
-            Component::BsanRt => &BsanRt,
+            Component::BorSanRt => &BorSanRt,
+            Component::CoreRt => &CoreRt,
             Component::LlvmRt => &LlvmRt,
             Component::LlvmPass => &LlvmPass,
         }
@@ -377,7 +379,9 @@ impl Deref for Component {
 }
 
 pub trait Buildable {
-    fn artifact(&self, env: &BsanEnv) -> String;
+    fn artifact(env: &BsanEnv) -> String
+    where
+        Self: Sized;
 
     fn build(&self, env: &mut BsanEnv, args: &[String]) -> Result<Option<PathBuf>>;
 
@@ -412,16 +416,16 @@ macro_rules! impl_component {
 
         impl Buildable for $struct_name {
             #[inline]
-            fn artifact(&self, _env: &BsanEnv) -> String {
+            fn artifact(_env: &BsanEnv) -> String {
                 $artifact_name.into()
             }
 
             fn doc(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-                env.doc(self.artifact(env), args)
+                env.doc(Self::artifact(env), args)
             }
 
             fn build(&self, env: &mut BsanEnv, args: &[String]) -> Result<Option<PathBuf>> {
-                let artifact = self.artifact(env);
+                let artifact = Self::artifact(env);
                 env.build(&artifact, args)?;
                 if $should_install {
                     Ok(Some(path!(env.artifact_dir() / artifact)))
@@ -431,23 +435,23 @@ macro_rules! impl_component {
             }
 
             fn clippy(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-                env.clippy(self.artifact(env), args)
+                env.clippy(Self::artifact(env), args)
             }
 
             fn install(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-                if $should_install { env.install(self.artifact(env), args) } else { Ok(()) }
+                if $should_install { env.install(Self::artifact(env), args) } else { Ok(()) }
             }
 
             fn check(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-                env.check(self.artifact(env), args)
+                env.check(Self::artifact(env), args)
             }
 
             fn test(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-                env.test(self.artifact(env), args)
+                env.test(Self::artifact(env), args)
             }
 
             fn miri(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-                if $should_miri { env.miri(self.artifact(env), args) } else { Ok(()) }
+                if $should_miri { env.miri(Self::artifact(env), args) } else { Ok(()) }
             }
         }
     };
@@ -510,8 +514,7 @@ impl LlvmRt {
         if env.mode() == Mode::Debug {
             cfg.define("COMPILER_RT_DEBUG", "ON");
         }
-
-        cfg.build_target(&LlvmRt.artifact(env));
+        cfg.build_target(&LlvmRt::artifact(env));
         Ok(cfg)
     }
 
@@ -528,12 +531,12 @@ impl LlvmRt {
 }
 
 impl Buildable for LlvmRt {
-    fn artifact(&self, env: &BsanEnv) -> String {
+    fn artifact(env: &BsanEnv) -> String {
         let host = &env.toolchain_config.meta.host;
         let arch = host.split("-").next().unwrap_or_else(|| {
             panic!("Invalid target triple: `{}`", env.toolchain_config.meta.host)
         });
-        format!("libclang_rt.bsan-{}.a", arch)
+        format!("libclang_rt.borsan-{}.a", arch)
     }
 
     fn build(&self, env: &mut BsanEnv, args: &[String]) -> Result<Option<PathBuf>> {
@@ -542,30 +545,115 @@ impl Buildable for LlvmRt {
             cfg.build_arg(arg);
         });
         let target_dir = path!(cfg.build() / "build" / "lib" / "linux");
-        let target = path!(target_dir / self.artifact(env));
+        let target = path!(target_dir / Self::artifact(env));
+
         Ok(Some(target))
     }
-    fn install(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-        env.in_mode(Mode::Release, |env| {
-            let built = self.build(env, args)?.expect("Compiler-rt was not built.");
-            env.copy_to_sysroot_libdir(&built)
-        })
+
+    /// Compiler-rt is installed only as part of the runtime.
+    fn install(&self, env: &mut BsanEnv, _args: &[String]) -> Result<()> {
+        BorSanRt.install(env, &[])
     }
 }
 
-struct BsanRt;
+/// The BorrowSanitizer runtime. Combines `LlvmRt` and `CoreRt` into a single
+/// archive that gets linked into users' programs.
+struct BorSanRt;
 
-impl Buildable for BsanRt {
-    fn artifact(&self, _env: &BsanEnv) -> String {
-        "libbsan_rt.a".into()
-    }
-
-    fn doc(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-        env.doc("bsan-rt", args)
+impl Buildable for BorSanRt {
+    /// The runtime has the same name as the compiler-rt archive,
+    /// but it is copied into a different location.
+    fn artifact(env: &BsanEnv) -> String {
+        LlvmRt::artifact(env)
     }
 
     fn build(&self, env: &mut BsanEnv, args: &[String]) -> Result<Option<PathBuf>> {
+        // Dependencies
+        let llvm_rt = LlvmRt.build(env, &[])?.expect("Compiler-rt was not built.");
+        let rust_rt = CoreRt.build(env, args)?.expect("The Rust runtime was not built.");
+
+        // Tools
+        let llvm_ar = env.target_binary("llvm-ar");
         let llvm_objcopy = env.target_binary("llvm-objcopy");
+
+        let output_dir = path!(env.artifact_dir() / "borsan-rt");
+        fs::create_dir_all(&output_dir)?;
+
+        // Extract the contents of the "core" runtime as a single object
+        // file. Make the object relocateable (-r), because this will be
+        // linked into arbitrary programs, and mark every single `__borsan_`
+        // symbol as undefined. This forces the linker to pull in the definitions
+        // of these APIs.
+        let rust_obj = path!(output_dir / "borsan_rt.o");
+        env.lld()
+            .args(["-r", "--undefined-glob=__borsan_*"])
+            .arg(&rust_rt)
+            .arg("-o")
+            .arg(&rust_obj)
+            .run()?;
+
+        // Then, we hide every symbol except for `__borsan_`. We depend on
+        // `core` and `alloc`, which would otherwise overlap with users' programs.
+        cmdq!(env.sh, "{llvm_objcopy} -w -G __borsan_* {rust_obj}").run()?;
+
+        // We create a temporary archive as a "staging area" for the final archive.
+        // This ensures that if the build fails for some reason, we won't leave
+        // an incomplete version of the final archive in the build directory.
+        let output = path!(output_dir / Self::artifact(env));
+        let tmp = output.with_extension("tmp");
+        if tmp.exists() {
+            fs::remove_file(&tmp)?;
+        }
+
+        // Finally, we add the contents of the Rust runtime to the LLVM runtime
+        // and save the final product to the temporary file before renaming it.
+        cmdq!(env.sh, "{llvm_ar} qL {tmp} {llvm_rt} {rust_obj}").run()?;
+        fs::rename(&tmp, &output)?;
+
+        Ok(Some(output))
+    }
+
+    fn install(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
+        env.in_mode(Mode::Release, |env| {
+            let built = self.build(env, args)?.expect("The runtime was not built.");
+            env.copy_to_sysroot_libdir(&built)
+        })
+    }
+
+    fn doc(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
+        CoreRt.doc(env, args)
+    }
+
+    fn test(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
+        CoreRt.test(env, args)
+    }
+
+    fn clippy(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
+        CoreRt.clippy(env, args)
+    }
+
+    fn check(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
+        CoreRt.check(env, args)
+    }
+
+    fn miri(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
+        CoreRt.miri(env, args)
+    }
+}
+
+/// The Rust component of the runtime. It is only installed as part of `BorSanRt`.
+struct CoreRt;
+
+impl Buildable for CoreRt {
+    fn artifact(_env: &BsanEnv) -> String {
+        "libborsan_core_rt.a".into()
+    }
+
+    fn doc(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
+        env.doc("core-rt", args)
+    }
+
+    fn build(&self, env: &mut BsanEnv, args: &[String]) -> Result<Option<PathBuf>> {
         let rust_runtime = env.with_flags("RUSTFLAGS", RT_FLAGS, |env| {
             let mut args: Vec<String> = args.to_vec();
             // We need to build the standard library from source so that we propagate
@@ -574,41 +662,30 @@ impl Buildable for BsanRt {
             // the symbol `rust_eh_personality` will be included, undefined, in the final
             // static library.
             args.push("-Zbuild-std=core,alloc".to_string());
-            env.build("bsan-rt", &args)?;
-            Ok(env.assert_artifact(&self.artifact(env)))
+            env.build("core-rt", &args)?;
+            Ok(env.assert_artifact(&Self::artifact(env)))
         })?;
-
-        cmdq!(env.sh, "{llvm_objcopy} -w -G __bsan_*").arg(&rust_runtime).run()?;
-
         Ok(Some(rust_runtime))
     }
 
     fn test(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-        env.with_flags("RUSTFLAGS", RT_FLAGS, |env| env.test("bsan-rt", args))
+        env.with_flags("RUSTFLAGS", RT_FLAGS, |env| env.test("core-rt", args))
     }
 
     fn clippy(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-        env.with_flags("RUSTFLAGS", RT_FLAGS, |env| env.clippy("bsan-rt", args))
+        env.with_flags("RUSTFLAGS", RT_FLAGS, |env| env.clippy("core-rt", args))
     }
 
     fn check(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-        env.with_flags("RUSTFLAGS", RT_FLAGS, |env| env.check("bsan-rt", args))
+        env.with_flags("RUSTFLAGS", RT_FLAGS, |env| env.check("core-rt", args))
     }
 
     fn miri(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
         env.with_flags(
             "MIRIFLAGS",
             &["-Zmiri-permissive-provenance", "-Zmiri-disable-alignment-check"],
-            |env| env.miri("bsan-rt", args),
+            |env| env.miri("core-rt", args),
         )
-    }
-
-    fn install(&self, env: &mut BsanEnv, args: &[String]) -> Result<()> {
-        env.in_mode(Mode::Release, |env| {
-            self.build(env, args)?;
-            let runtime = env.assert_artifact(&self.artifact(env));
-            env.copy_to_sysroot_libdir(&runtime)
-        })
     }
 }
 
@@ -645,7 +722,7 @@ impl LlvmPass {
 }
 
 impl Buildable for LlvmPass {
-    fn artifact(&self, env: &BsanEnv) -> String {
+    fn artifact(env: &BsanEnv) -> String {
         let Some(llvm_version) = env.toolchain_config.meta.llvm_version.as_ref() else {
             crate::utils::show_error!(
                 "Unable to resolve the LLVM version of the BorrowSanitizer toolchain."
@@ -655,7 +732,7 @@ impl Buildable for LlvmPass {
         let ext = "dylib";
         #[cfg(target_os = "linux")]
         let ext = "so";
-        format!("libbsan-plugin-{}.{ext}", llvm_version.major)
+        format!("libborsan-plugin-{}.{ext}", llvm_version.major)
     }
 
     fn doc(&self, _env: &mut BsanEnv, _args: &[String]) -> Result<()> {
@@ -664,10 +741,10 @@ impl Buildable for LlvmPass {
 
     fn build(&self, env: &mut BsanEnv, _args: &[String]) -> Result<Option<PathBuf>> {
         let mut cfg = LlvmPass::cmake(env)?;
-        cfg.build_target("bsan_plugin");
+        cfg.build_target("borsan_plugin");
         cfg.pic(true);
         let path = cfg.build();
-        Ok(Some(path!(path / "build" / self.artifact(env))))
+        Ok(Some(path!(path / "build" / Self::artifact(env))))
     }
 
     fn test(&self, _env: &mut BsanEnv, _args: &[String]) -> Result<()> {

@@ -5,7 +5,7 @@
 <img src="bor.svg" align="right" width="175px" alt=""
  title="Art by Molly MacLaren">
  
-BorrowSanitizer is a work-in-progress LLVM instrumentation pass for detecting aliasing violations in multi-language Rust applications. Our project is still in early development, but may help you find cross-language bugs otherwise undetectable by Miri. Our goal is to support detecting the following types of errors:
+BorrowSanitizer (BorSan) is a work-in-progress LLVM instrumentation pass for detecting aliasing violations in multi-language Rust applications. Our project is still in early development, but may help you find cross-language bugs otherwise undetectable by Miri. Our goal is to support detecting the following types of errors:
 
 * Violations of Rust's [*Tree Borrows*](https://perso.crans.org/vanille/treebor/) aliasing model.
 * Accesses out-of-bounds
@@ -27,7 +27,7 @@ docker pull ghcr.io/borrowsanitizer/bsan:latest
 ```
 Then, launch a container and attach a shell.
 ```
-docker run -it bsan:latest
+docker run -it ghcr.io/borrowsanitizer/bsan:latest
 ```
 Once inside the container, you can use our Cargo plugin to build and test crates using BorrowSanitizer. 
 ```
@@ -47,5 +47,6 @@ BorrowSanitizer has been used to find a variety of new cross-language aliasing b
 * [Writing through an immutable reference in CXX](https://github.com/dtolnay/cxx/issues/1762)
 
 ## Credits
+Our core runtime library ([`core-rt`](https://github.com/BorrowSanitizer/bsan/tree/main/core-rt)) started out a fork of [Miri's](https://github.com/rust-lang/miri) Tree Borrows implementation. 
 
 [<img src="https://borrowsanitizer.com/images/zulip-icon-circle.svg" alt="Zulip" style="height: 1em;"/> Zulip](https://zulip.com/) sponsors free hosting for BorrowSanitizer. Zulip is an organized team chat app designed for efficient communication.

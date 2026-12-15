@@ -45,22 +45,26 @@ ENV PATH="/root/.cargo/bin:${PATH}"
 
 FROM base AS build-image-dev
 RUN mkdir /build-xb
-COPY bsan-script /build-xb/bsan-script
+COPY xb-script /build-xb/xb-script
 COPY config.toml /build-xb/
 COPY xb /build-xb/
 WORKDIR /build-xb
 RUN ./xb --skip setup
 
 FROM base AS image-dev
-COPY --from=build-image-dev /root/.rustup/toolchains/bsan /root/.rustup/toolchains/bsan
+COPY --from=build-image-dev /root/.rustup/toolchains/borsan /root/.rustup/toolchains/borsan
 COPY --from=build-image-dev /root/.cargo/ /root/.cargo
+RUN rustup toolchain link bsan /root/.rustup/toolchains/borsan
 
 FROM base AS build-image-release
-RUN --mount=type=bind,target=/bsan,rw \
-    cd /bsan \
+RUN --mount=type=bind,target=/borsan,rw \
+    cd /borsan \
     && ./xb install
 
 FROM base AS image-release
-COPY --from=build-image-release /root/.rustup/toolchains/bsan /root/.rustup/toolchains/bsan
+COPY --from=build-image-release /root/.rustup/toolchains/borsan /root/.rustup/toolchains/borsan
 COPY --from=build-image-release /root/.cargo/bin /root/.cargo/bin
-RUN rustup default bsan && rustc -vV
+RUN rustup default borsan \
+    && rustc -vV \
+    && rustc +borsan -vV \
+    && cargo bsan --version
