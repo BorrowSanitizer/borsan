@@ -15,8 +15,7 @@ workflows:
         - 'docker/setup-buildx-action@v4.4.1'
     '.github/workflows/bench-cleanup.yml':
         - 'actions/checkout@v7.0.1'
-    '.github/workflows/bench-pr.yml':
-        - 'actions/checkout@v7.0.1'
+    '.github/workflows/bench-pr.yml': []
     '.github/workflows/bench.yml':
         - 'actions/checkout@v7.0.1'
         - 'actions/download-artifact@v8.0.2'
