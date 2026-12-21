@@ -2,8 +2,8 @@ source = "nightly"
 
 [nightly]
 url = "https://ci-artifacts.rust-lang.org/rustc-builds/"
-rust_sha = "a27f10be2667d9e20097e243fd5e9c25c6b5c7fe"
-llvm_sha = "bd7951a39a64ff0079af1bdbe48711edb39b059f"
+rust_sha = "47a8f579a69d8698076118bb70e11452ce91d6b3"
+llvm_sha = "92e03afdfa564c44fe05fac9cc43180df9a9859d"
 
 [rolling]
 url = "https://github.com/BorrowSanitizer/rust/releases/download/"
