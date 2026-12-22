@@ -201,6 +201,7 @@ where
 
 impl<NodeContinue, NodeApp, T> Drop for TreeVisitorStack<NodeContinue, NodeApp, T> {
     fn drop(&mut self) {
+        self.stack.clear();
         VISIT_STACK.replace(Some(mem::take(&mut self.stack)));
     }
 }
