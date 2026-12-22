@@ -60,9 +60,10 @@ impl Provenance {
     /// This does not require a base address, because it is
     /// used to model the effects of LLVM's `lifetime.end` and
     /// popping a stack frame.  
-    pub fn dealloc_stack(self, ctx: &GlobalCtx, span: Span) {
-        if let Some(guard) = AllocGuard::for_alloc(ctx, self) {
-            let _ = guard.dealloc(span);
+    pub fn dealloc_stack(self, ctx: &GlobalCtx, span: Span) -> UBResult<()> {
+        match AllocGuard::for_alloc(ctx, self) {
+            Some(guard) => guard.dealloc(span),
+            None => Ok(()),
         }
     }
 
