@@ -44,7 +44,6 @@ use crate::tree_borrows::perms::AccessKind;
 /// A global atomic counter used to generate unique allocation IDs.
 /// The count begins at 1, to reserve 0 as a default value for
 /// uninitialized allocations.
-#[unsafe(no_mangle)]
 pub static ALLOC_ID_CTR: AtomicUsize = AtomicUsize::new(1);
 
 /// A unique identifier for an allocation. This
