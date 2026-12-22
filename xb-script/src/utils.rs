@@ -129,7 +129,7 @@ pub fn install_git_hooks(root_dir: &PathBuf) -> Result<()> {
     let git_hooks_dir = path!(root_dir / ".git" / "hooks");
 
     let install_hook = |hook: GitHook| {
-        let hooks_dir = path!(root_dir / "bsan-script" / "etc");
+        let hooks_dir = path!(root_dir / "xb-script" / "etc");
         let hook_name = hook.value();
 
         println!("Installing {hook_name:?} hook...");

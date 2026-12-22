@@ -38,7 +38,7 @@ fn show_help() {
 }
 
 fn show_version() {
-    print!("bsan {}", env!("CARGO_PKG_VERSION"));
+    print!("cargo-bsan {}", env!("CARGO_PKG_VERSION"));
     let version = format!("{} {}", env!("GIT_HASH"), env!("COMMIT_DATE"));
     if version.len() > 1 {
         print!(" ({version})");
@@ -377,22 +377,22 @@ fn bsan_rustflags(env: &EnvConfig, deps: &Dependencies, llvm_tools: &LlvmTools) 
         .map(ToString::to_string)
         .collect::<Vec<_>>();
 
-    let (llvm_include, llvm_lib) = deps.llvm_runtime();
-    additional_args.push(format!("-L{}", llvm_include.display()));
-    additional_args.push(format!("-lstatic={llvm_lib}"));
-    // Link the preinit anchor function to populate the `.preinit_array` header
-    additional_args.push(String::from("-Clink-arg=-Wl,-u,__bsan_preinit_anchor"));
-
+    // The Rust component of the runtime overrides weak definitions in its compiler-rt
+    // component, and nothing references it strongly. It is linked only when the whole
+    // archive is; in no-op mode, we link the archive lazily, which leaves it out.
     if env.nop {
-        // We use a dedicated, strong "anchor" symbol to prevent the linker from discarding
-        // the Rust component of the runtime, which is otherwise only used via weak symbols.
-        // In no-op mode, we intentionally do *not* want to link the Rust component, so we need
-        // to define the anchor manually.
-        additional_args.push(String::from("-Clink-arg=-Wl,--defsym=__bsan_rust_runtime_anchor=0"));
+        let (rt_dir, rt_lib) = deps.runtime_lib();
+        additional_args.push(format!("-L{}", rt_dir.display()));
+        additional_args.push(format!("-lstatic={rt_lib}"));
+        // Nothing pulls the object that populates the `.preinit_array` header out of the
+        // archive, so we pull it with its anchor. `--whole-archive` already includes it.
+        additional_args.push(String::from("-Clink-arg=-Wl,-u,__borsan_preinit_anchor"));
     } else {
-        let (rust_include, rust_lib) = deps.rust_runtime();
-        additional_args.push(format!("-Clink-arg=-L{}", rust_include.display()));
-        additional_args.push(format!("-Clink-arg=-l{rust_lib}"));
+        // These are link arguments, rather than `-l` flags, because they reach only the final
+        // link. A static library passed with `-l` is also bundled into every rlib.
+        additional_args.push(String::from("-Clink-arg=-Wl,--whole-archive"));
+        additional_args.push(format!("-Clink-arg={}", deps.runtime.display()));
+        additional_args.push(String::from("-Clink-arg=-Wl,--no-whole-archive"));
     }
 
     // Rust will receive `-lc++` if it's linking C++ dependencies, so it needs to
@@ -408,7 +408,7 @@ fn bsan_rustflags(env: &EnvConfig, deps: &Dependencies, llvm_tools: &LlvmTools) 
         additional_args.push(String::from("-Clinker-plugin-lto"));
         additional_args
             .push(format!("-Clink-arg=-Wl,--load-pass-plugin={}", deps.llvm_pass.display()));
-        additional_args.push(String::from("-Clink-arg=-Wl,--lto-newpm-passes=bsan"));
+        additional_args.push(String::from("-Clink-arg=-Wl,--lto-newpm-passes=borsan"));
         additional_args.push(String::from("-Clink-arg=-Wl,--lto-O0"));
     } else {
         additional_args.push(format!("-Zllvm-plugins={}", deps.llvm_pass.display()));
@@ -441,20 +441,17 @@ pub fn bsan_ldflags(env: &EnvConfig, deps: &Dependencies, llvm_tools: &LlvmTools
     additional_args.extend(BSAN_SYSTEM_LIBS.iter().map(|lib| format!("-l{lib}")));
     additional_args.push(String::from("-Wl,--pop-state"));
 
-    let (llvm_include, llvm_lib) = deps.llvm_runtime();
-    additional_args.push(format!("-L{}", llvm_include.display()));
-    additional_args.push(format!("-l{llvm_lib}"));
-    additional_args.push(String::from("-Wl,-u,__bsan_preinit_anchor"));
+    // See `bsan_rustflags`: the Rust component of the runtime is linked only when the
+    // whole archive is, which we avoid in no-op mode.
     if env.nop {
-        // We use a dedicated, strong "anchor" symbol to prevent the linker from discarding
-        // the Rust component of the runtime, which is otherwise only used via weak symbols.
-        // In no-op mode, we intentionally do *not* want to link the Rust component, so we need
-        // to define the anchor manually.
-        additional_args.push(String::from("-Wl,--defsym=__bsan_rust_runtime_anchor=0"));
+        let (rt_dir, rt_lib) = deps.runtime_lib();
+        additional_args.push(format!("-L{}", rt_dir.display()));
+        additional_args.push(format!("-l{rt_lib}"));
+        additional_args.push(String::from("-Wl,-u,__borsan_preinit_anchor"));
     } else {
-        let (rust_include, rust_lib) = deps.rust_runtime();
-        additional_args.push(format!("-L{}", rust_include.display()));
-        additional_args.push(format!("-l{rust_lib}"));
+        additional_args.push(String::from("-Wl,--whole-archive"));
+        additional_args.push(deps.runtime.display().to_string());
+        additional_args.push(String::from("-Wl,--no-whole-archive"));
     }
     additional_args
 }

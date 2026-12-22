@@ -315,12 +315,16 @@ pub fn create_symlink(target: &Path, link_name: &str) -> io::Result<PathBuf> {
     }
     let link_path = temp_dir.join(link_name);
 
-    if link_path.exists() {
-        let metadata = symlink_metadata(&link_path)?;
+    if let Ok(metadata) = symlink_metadata(&link_path) {
         assert!(metadata.is_symlink(), "unexpected, non-symlink file: {link_path:?}");
-        return Ok(link_path);
+        if fs::read_link(&link_path)?.as_path() == target {
+            return Ok(link_path);
+        }
     }
 
-    symlink(target, &link_path)?;
+    let tmp_path = temp_dir.join(format!("{link_name}.{}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    symlink(target, &tmp_path)?;
+    fs::rename(&tmp_path, &link_path)?;
     Ok(link_path)
 }

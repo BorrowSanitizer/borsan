@@ -13,8 +13,8 @@ use core::ffi::c_void;
 use core::fmt::{self, Debug};
 // We use a custom panic handler in release mode,
 // which is necessary for `#[no_std]`. However,
-// panics are compiled away as aborts, so it is never
-// actually executed.
+// panics are compiled away as aborts, so it is
+// never actually executed.
 #[cfg(not(test))]
 use core::panic::PanicInfo;
 use core::ptr::NonNull;
@@ -41,17 +41,9 @@ use crate::helpers::{AllocRange, Size};
 use crate::sanitizer_common::{SharedSanitizerFlags, Span};
 use crate::tree_borrows::perms::AccessKind;
 
-/// This dedicated, unused "anchor" symbol ensures that the
-/// Rust component of the runtime is not discarded during linking.
-/// Otherwise, the linker will always discard the Rust component
-/// because it only provides definitions for weak symbols.
-#[unsafe(no_mangle)]
-extern "C" fn __bsan_rust_runtime_anchor() {}
-
 /// A global atomic counter used to generate unique allocation IDs.
 /// The count begins at 1, to reserve 0 as a default value for
 /// uninitialized allocations.
-#[unsafe(no_mangle)]
 pub static ALLOC_ID_CTR: AtomicUsize = AtomicUsize::new(1);
 
 /// A unique identifier for an allocation. This
@@ -91,7 +83,7 @@ impl fmt::Display for AllocId {
 // defined within the LLVM runtime, because it is directly
 // incremented by the runtime to create new identifiers.
 unsafe extern "C" {
-    #[link_name = "__bsan_bor_tag_ctr"]
+    #[link_name = "__borsan_bor_tag_ctr"]
     unsafe static BOR_TAG_CTR: AtomicUsize;
 }
 
@@ -194,7 +186,7 @@ impl AllocInfo {
 /// is initialized. Every other API function depends on
 /// this function having been called.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_internal_init(flags: NonNull<SharedSanitizerFlags>) {
+unsafe extern "C" fn __borsan_internal_init(flags: NonNull<SharedSanitizerFlags>) {
     unsafe {
         init_global_ctx(flags);
     }
@@ -240,7 +232,7 @@ pub struct RetagInfo<'a> {
 /// the input provenance will be written to the output destination,
 /// unchanged. Returns `true` if the call triggered undefined behavior.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_retag_impl(
+unsafe extern "C" fn __borsan_retag_impl(
     ptr: *mut c_void,
     size: Size,
     flags: RetagFlags,
@@ -276,7 +268,7 @@ unsafe extern "C" fn __bsan_retag_impl(
 /// Removes a protector for the permission specified by the provenance value.
 /// This will never trigger undefined behavior.
 #[unsafe(no_mangle)]
-extern "C" fn __bsan_protector_end_impl(prov: Provenance, pc: Span) {
+extern "C" fn __borsan_protector_end_impl(prov: Provenance, pc: Span) {
     let ctx = unsafe { global_ctx() };
     prov.protector_end(ctx, pc);
 }
@@ -284,7 +276,7 @@ extern "C" fn __bsan_protector_end_impl(prov: Provenance, pc: Span) {
 /// Applies the effects of a read access for the given size, base address,
 /// and provenance. Returns `true` if the access was undefined behavior,
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_read_impl(
+unsafe extern "C" fn __borsan_read_impl(
     ptr: *mut c_void,
     size: Size,
     prov: Provenance,
@@ -299,7 +291,7 @@ unsafe extern "C" fn __bsan_read_impl(
 /// Applies the effects of a write access for the given size,
 /// base address, and provenance. Returns `true` if the access was undefined behavior,
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_write_impl(
+unsafe extern "C" fn __borsan_write_impl(
     ptr: *mut c_void,
     size: Size,
     prov: Provenance,
@@ -315,7 +307,7 @@ unsafe extern "C" fn __bsan_write_impl(
 /// The metadata is written to the (uninitialized) block of the given provenance, and its
 /// borrow tag becomes the root of the allocation's tree.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_alloc_impl(ptr: *mut c_void, size: Size, prov: Provenance, pc: Span) {
+unsafe extern "C" fn __borsan_alloc_impl(ptr: *mut c_void, size: Size, prov: Provenance, pc: Span) {
     let ctx = unsafe { global_ctx() };
     let range = AllocRange::for_access(ptr, size);
     ctx.removing_exposed_provenance(range, false, || {
@@ -329,7 +321,7 @@ unsafe extern "C" fn __bsan_alloc_impl(ptr: *mut c_void, size: Size, prov: Prove
 /// Applies the effects of a deallocation for the given base address and provenance.
 /// Returns `true` if the access was undefined behavior.
 #[unsafe(no_mangle)]
-extern "C" fn __bsan_dealloc(ptr: *mut c_void, prov: Provenance, pc: Span) -> bool {
+extern "C" fn __borsan_dealloc(ptr: *mut c_void, prov: Provenance, pc: Span) -> bool {
     debug_bsan!("dealloc", ptr, prov);
     let ctx = unsafe { global_ctx() };
     prov.dealloc_heap(ctx, Size::from_bytes(ptr.addr()), pc).report(pc)
@@ -338,21 +330,21 @@ extern "C" fn __bsan_dealloc(ptr: *mut c_void, prov: Provenance, pc: Span) -> bo
 /// Increments the reference count associated with a provenance value,
 /// returning `true` if the count transitioned from zero to one.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_rc_inc_impl(prov: Provenance) -> bool {
+unsafe extern "C" fn __borsan_rc_inc_impl(prov: Provenance) -> bool {
     prov.increment()
 }
 
 /// Decrements the reference count associated with the given provenance value,
 /// returning `true` if the count reached zero.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_rc_dec_impl(prov: Provenance) -> bool {
+unsafe extern "C" fn __borsan_rc_dec_impl(prov: Provenance) -> bool {
     prov.decrement()
 }
 
 /// Initializes stack allocation metadata in-place, invalidating the
 /// provenance associated with this allocation in a previous lifetime.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_alloc_stack_impl(
+unsafe extern "C" fn __borsan_alloc_stack_impl(
     ptr: *mut c_void,
     size: Size,
     prov: Provenance,
@@ -372,7 +364,7 @@ unsafe extern "C" fn __bsan_alloc_stack_impl(
 /// Used exclusively for stack allocations. If the allocation has already been
 /// deallocated then this is a no-op, following LLVM's lifetime.start semantics.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_dealloc_stack_impl(prov: Provenance, span: Span) {
+unsafe extern "C" fn __borsan_dealloc_stack_impl(prov: Provenance, span: Span) {
     debug_bsan!("dealloc_stack", core::ptr::null::<c_void>(), prov);
     let ctx = unsafe { global_ctx() };
     prov.dealloc_stack(ctx, span);
@@ -382,7 +374,7 @@ unsafe extern "C" fn __bsan_dealloc_stack_impl(prov: Provenance, span: Span) {
 /// pointer-to-integer cast), so that it can later be recovered when an
 /// integer is cast back to a pointer with wildcard provenance.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_expose_prov_impl(prov: Provenance) {
+unsafe extern "C" fn __borsan_expose_prov_impl(prov: Provenance) {
     let ctx = unsafe { global_ctx() };
     prov.expose(ctx);
 }
@@ -408,7 +400,7 @@ pub enum PruneResult {
 
 /// Prunes a series of nodes that are identified by the list of borrow tags.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_prune(
+unsafe extern "C" fn __borsan_prune(
     alloc_info: NonNull<AllocInfo>,
     bor_tags: *const BorTag,
     len: usize,
@@ -433,7 +425,7 @@ unsafe extern "C" fn __bsan_prune(
 /// Deallocates an allocation metadata object. This instance must
 /// be unreachable from any provenance value in shadow memory.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn __bsan_eject(alloc_info: NonNull<AllocInfo>) {
+unsafe extern "C" fn __borsan_eject(alloc_info: NonNull<AllocInfo>) {
     unsafe {
         // # Safety
         // Normally, we would have to lock the instance prior
@@ -446,18 +438,18 @@ unsafe extern "C" fn __bsan_eject(alloc_info: NonNull<AllocInfo>) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn __bsan_print(prov: Provenance) {
+extern "C" fn __borsan_print(prov: Provenance) {
     crate::println!("{prov:?}");
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn __bsan_print_borrow_state(prov: Provenance) {
+extern "C" fn __borsan_print_borrow_state(prov: Provenance) {
     let ctx = unsafe { global_ctx() };
     prov.debug_print_tree(ctx, false);
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn __bsan_tree_size(prov: Provenance) {
+extern "C" fn __borsan_tree_size(prov: Provenance) {
     let ctx = unsafe { global_ctx() };
     if let Some(size) = prov.debug_tree_size(ctx) {
         crate::println!("Tree size: {size}");
@@ -465,13 +457,13 @@ extern "C" fn __bsan_tree_size(prov: Provenance) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn __bsan_snapshot(prov: Provenance) {
+extern "C" fn __borsan_snapshot(prov: Provenance) {
     let ctx = unsafe { global_ctx() };
     prov.debug_take_snapshot(ctx);
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn __bsan_print_diff(prov: Provenance) {
+extern "C" fn __borsan_print_diff(prov: Provenance) {
     let ctx = unsafe { global_ctx() };
     prov.debug_print_diff(ctx);
 }

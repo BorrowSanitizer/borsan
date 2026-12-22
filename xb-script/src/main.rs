@@ -12,7 +12,7 @@ mod setup;
 mod stats;
 mod utils;
 
-static TOOLCHAIN_NAME: &str = "bsan";
+static TOOLCHAIN_NAME: &str = "borsan";
 static DEPENDENCIES: &[&str] = &["cmake", "ninja", "curl", "clang", "clang-tidy", "python3"];
 static TARGETS: &[&str] = &["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"];
 

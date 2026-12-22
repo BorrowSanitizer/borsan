@@ -115,7 +115,7 @@ impl BsanEnv {
         let deps_dir = toolchain_dir.unwrap_or_else(|| {
             let sysroot = active_sysroot().unwrap();
             if let Some(parent) = sysroot.parent() {
-                path!(parent / "bsan")
+                path!(parent / TOOLCHAIN_NAME)
             } else {
                 show_error!(
                     "Please specify an installation directory for our toolchain using `xb --toolchain-dir=[dir]`."
@@ -177,7 +177,7 @@ impl BsanEnv {
         if cargo_extra_flags.iter().any(|a| a == "--release" || a.starts_with("--profile")) {
             // This makes binaries end up in different paths, let's not do that.
             show_error!(
-                "Passing `--release` or `--profile` in `CARGO_EXTRA_FLAGS` will totally confuse bsan-script, please don't do that."
+                "Passing `--release` or `--profile` in `CARGO_EXTRA_FLAGS` will totally confuse borsan, please don't do that."
             );
         }
         // Also set `-Zroot-dir` for cargo, to print diagnostics relative to the miri dir.

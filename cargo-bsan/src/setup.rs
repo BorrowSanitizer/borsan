@@ -11,9 +11,9 @@ use crate::arg::*;
 use crate::llvm::LlvmTools;
 use crate::util::*;
 
-const RUST_RT: &str = "libbsan_rt";
-const LLVM_RT: &str = "libclang_rt.bsan";
-const LLVM_PLUGIN: &str = "libbsan-plugin";
+/// The BorrowSanitizer runtime: its compiler-rt component and its Rust component, in one archive.
+const RUNTIME: &str = "libclang_rt.borsan";
+const LLVM_PLUGIN: &str = "libborsan-plugin";
 
 pub struct EnvConfig {
     pub verbose: bool,
@@ -56,8 +56,7 @@ impl EnvConfig {
 }
 
 pub struct Dependencies {
-    pub rust_runtime: PathBuf,
-    pub llvm_runtime: PathBuf,
+    pub runtime: PathBuf,
     pub llvm_pass: PathBuf,
 }
 
@@ -82,65 +81,41 @@ impl Dependencies {
             );
         };
 
-        let rust_runtime_name = format!("{RUST_RT}.a");
-        let Some(rust_runtime) =
-            ensure_library_var("BSAN_RT_RUST", host_sysroot, &rust_runtime_name)
-        else {
-            show_error!(
-                "failed to locate the BorrowSanitizer core runtime ({rust_runtime_name}) within the host sysroot."
-            );
-        };
-
-        let llvm_runtime_name = {
+        let runtime_name = {
             let host = &version.host;
             let components: Vec<&str> = host.split("-").collect();
             if let Some(arch) = components.first() {
-                format!("{LLVM_RT}-{arch}.a")
+                format!("{RUNTIME}-{arch}.a")
             } else {
                 show_error!(
                     "Failed to resolve the host architecture from the target triple: {host}"
                 );
             }
         };
-        let Some(llvm_runtime) =
-            ensure_library_var("BSAN_RT_LLVM", host_sysroot, &llvm_runtime_name)
-        else {
+        let Some(runtime) = ensure_library_var("BSAN_RT", host_sysroot, &runtime_name) else {
             show_error!(
-                "failed to locate the BorrowSanitizer LLVM runtime ({llvm_runtime_name}) within the host sysroot."
+                "failed to locate the BorrowSanitizer runtime ({runtime_name}) within the host sysroot."
             );
         };
 
-        Self { rust_runtime, llvm_runtime, llvm_pass }
+        Self { runtime, llvm_pass }
     }
 
     pub fn populate_env(&self, cmd: &mut Command) {
-        cmd.env("BSAN_RT_LLVM", &self.llvm_runtime);
-        cmd.env("BSAN_RT_RUST", &self.rust_runtime);
+        cmd.env("BSAN_RT", &self.runtime);
         cmd.env("BSAN_PLUGIN", &self.llvm_pass);
     }
 
     pub fn from_env() -> Self {
-        let llvm_runtime = expect_env_path("BSAN_RT_LLVM");
-        let rust_runtime = expect_env_path("BSAN_RT_RUST");
+        let runtime = expect_env_path("BSAN_RT");
         let llvm_pass = expect_env_path("BSAN_PLUGIN");
-        Self { rust_runtime, llvm_runtime, llvm_pass }
+        Self { runtime, llvm_pass }
     }
 
-    pub fn llvm_runtime(&self) -> (PathBuf, String) {
-        Self::rt_include(&self.llvm_runtime).unwrap_or_else(|| {
-            show_error!(
-                "Invalid format for LLVM runtime (`BSAN_RT_LLVM`): {}",
-                self.llvm_runtime.display()
-            )
-        })
-    }
-
-    pub fn rust_runtime(&self) -> (PathBuf, String) {
-        Self::rt_include(&self.rust_runtime).unwrap_or_else(|| {
-            show_error!(
-                "Invalid format for LLVM runtime (`BSAN_RT_RUST`): {}",
-                self.llvm_runtime.display()
-            )
+    /// The directory containing the runtime, and the name to pass to `-l`.
+    pub fn runtime_lib(&self) -> (PathBuf, String) {
+        Self::rt_include(&self.runtime).unwrap_or_else(|| {
+            show_error!("Invalid format for the runtime (`BSAN_RT`): {}", self.runtime.display())
         })
     }
 

@@ -11,7 +11,7 @@ use crate::TOOLCHAIN_NAME;
 use crate::env::BsanConfig;
 use crate::utils::{self, PromptResult, cmdq, prompt_user_unless, show_error, version_meta};
 
-static INSTALL_PROMPT: &str = "You need to configure a custom Rust toolchain (`bsan`) to build BorrowSanitizer from source. Continue?";
+static INSTALL_PROMPT: &str = "You need to configure a custom Rust toolchain (`borsan`) to build BorrowSanitizer from source. Continue?";
 
 // The endpoint where BorrowSanitizer's release artifacts are stored.
 static GH_ARTIFACT_URL: &str = "https://github.com/BorrowSanitizer/bsan/releases/download/";
@@ -209,14 +209,14 @@ pub fn ensure_llvm_cmake(
     let compiler_rt_src = path!(toolchain_dir / "compiler-rt");
     if !compiler_rt_src.exists() {
         show_error!(
-            "Unable to locate the source for `compiler-rt` within the sysroot for the `bsan` toolchain."
+            "Unable to locate the source for `compiler-rt` within the sysroot for the `borsan` toolchain."
         );
     }
 
-    let llvm_sparse = path!(root_dir / "bsan-script" / "etc" / "llvm-sparse");
+    let llvm_sparse = path!(root_dir / "xb-script" / "etc" / "llvm-sparse");
     if !llvm_sparse.exists() {
         show_error!(
-            "Unable to locate sparse checkout config file `llvm-sparse` in `bsan-script/etc/`."
+            "Unable to locate sparse checkout config file `llvm-sparse` in `xb-script/etc/`."
         );
     }
 

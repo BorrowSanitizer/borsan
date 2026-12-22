@@ -1,11 +1,11 @@
 [workspace]
-members = ["bsan-rt", "bsan-script", "cargo-bsan"]
-default-members = ["bsan-script", "cargo-bsan"]
+members = ["core-rt", "xb-script", "cargo-bsan"]
+default-members = ["xb-script", "cargo-bsan"]
 exclude = ["tests/test-cargo-bsan"]
 resolver = "3"
 
 [package]
-name = "bsan"
+name = "borsan"
 version = "0.1.0"
 edition = "2021"
 
@@ -15,8 +15,12 @@ ui_test = "0.30.7"
 rustc_version = "0.4"
 regex = "1.13.2"
 tempfile = "3"
-libc = "0.2.191"
+libc = "0.2.192"
 
 [[test]]
 name = "ui"
 harness = false
+
+[profile.dist]
+inherits = "release"
+codegen-units = 1
