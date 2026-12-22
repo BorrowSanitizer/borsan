@@ -572,29 +572,9 @@ impl Buildable for BorSanRt {
         let llvm_rt = LlvmRt.build(env, &[])?.expect("Compiler-rt was not built.");
         let rust_rt = CoreRt.build(env, args)?.expect("The Rust runtime was not built.");
 
-        // Tools
         let llvm_ar = env.target_binary("llvm-ar");
-        let llvm_objcopy = env.target_binary("llvm-objcopy");
-
         let output_dir = path!(env.artifact_dir() / "borsan-rt");
         fs::create_dir_all(&output_dir)?;
-
-        // Extract the contents of the "core" runtime as a single object
-        // file. Make the object relocateable (-r), because this will be
-        // linked into arbitrary programs, and mark every single `__borsan_`
-        // symbol as undefined. This forces the linker to pull in the definitions
-        // of these APIs.
-        let rust_obj = path!(output_dir / "borsan_rt.o");
-        env.lld()
-            .args(["-r", "--undefined-glob=__borsan_*"])
-            .arg(&rust_rt)
-            .arg("-o")
-            .arg(&rust_obj)
-            .run()?;
-
-        // Then, we hide every symbol except for `__borsan_`. We depend on
-        // `core` and `alloc`, which would otherwise overlap with users' programs.
-        cmdq!(env.sh, "{llvm_objcopy} -w -G __borsan_* {rust_obj}").run()?;
 
         // We create a temporary archive as a "staging area" for the final archive.
         // This ensures that if the build fails for some reason, we won't leave
@@ -605,9 +585,7 @@ impl Buildable for BorSanRt {
             fs::remove_file(&tmp)?;
         }
 
-        // Finally, we add the contents of the Rust runtime to the LLVM runtime
-        // and save the final product to the temporary file before renaming it.
-        cmdq!(env.sh, "{llvm_ar} qL {tmp} {llvm_rt} {rust_obj}").run()?;
+        cmdq!(env.sh, "{llvm_ar} qL {tmp} {llvm_rt} {rust_rt}").run()?;
         fs::rename(&tmp, &output)?;
 
         Ok(Some(output))
@@ -654,7 +632,11 @@ impl Buildable for CoreRt {
     }
 
     fn build(&self, env: &mut BsanEnv, args: &[String]) -> Result<Option<PathBuf>> {
-        let rust_runtime = env.with_flags("RUSTFLAGS", RT_FLAGS, |env| {
+        let mut flags = RT_FLAGS.to_vec();
+        flags.push("-Zstaticlib-hide-internal-symbols");
+        flags.push("-Zstaticlib-rename-internal-symbols");
+
+        let rust_runtime = env.with_flags("RUSTFLAGS", &flags, |env| {
             let mut args: Vec<String> = args.to_vec();
             // We need to build the standard library from source so that we propagate
             // `-Cpanic=abort` to `core` and `alloc`. Otherwise, we will use the prebuilt

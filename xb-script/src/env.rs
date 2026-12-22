@@ -281,11 +281,6 @@ impl BsanEnv {
         }
     }
 
-    pub fn lld(&self) -> Cmd<'_> {
-        let rust_lld = self.target_binary("rust-lld");
-        cmdq!(self.sh, "{rust_lld} -flavor gnu")
-    }
-
     pub fn sysroot_binary(&self, binary_name: &str) -> PathBuf {
         let bin_dir = path!(self.sysroot / "bin");
         let binary = path!(bin_dir / binary_name);
