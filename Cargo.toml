@@ -1,3 +1,5 @@
+cargo-features = ["profile-rustflags"]
+
 [workspace]
 members = ["core-rt", "xb-script", "cargo-bsan"]
 default-members = ["xb-script", "cargo-bsan"]
@@ -21,6 +23,17 @@ libc = "0.2.192"
 name = "ui"
 harness = false
 
-[profile.dist]
-inherits = "release"
-codegen-units = 1
+[profile.release.package.core_rt]
+rustflags = ["-Zstaticlib-hide-internal-symbols", "-Zstaticlib-rename-internal-symbols"]
+
+[profile.dev.package.core_rt]
+rustflags = ["-Zstaticlib-hide-internal-symbols", "-Zstaticlib-rename-internal-symbols"]
+
+[profile.test.package.core_rt]
+rustflags = []
+
+[profile.lint]
+inherits = "dev"
+
+[profile.lint.package.core_rt]
+rustflags = []

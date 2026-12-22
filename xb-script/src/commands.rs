@@ -459,13 +459,7 @@ macro_rules! impl_component {
 
 impl_component!(CargoBsan, "cargo-bsan", true, false);
 
-static RT_FLAGS: &[&str] = &[
-    "-Cpanic=abort",
-    "-Zpanic_abort_tests",
-    "-Cembed-bitcode=yes",
-    "-Clto",
-    "-Crelocation-model=pic",
-];
+static RT_FLAGS: &[&str] = &["-Cpanic=abort", "-Zpanic_abort_tests"];
 
 struct LlvmRt;
 impl LlvmRt {
@@ -632,11 +626,7 @@ impl Buildable for CoreRt {
     }
 
     fn build(&self, env: &mut BsanEnv, args: &[String]) -> Result<Option<PathBuf>> {
-        let mut flags = RT_FLAGS.to_vec();
-        flags.push("-Zstaticlib-hide-internal-symbols");
-        flags.push("-Zstaticlib-rename-internal-symbols");
-
-        let rust_runtime = env.with_flags("RUSTFLAGS", &flags, |env| {
+        let rust_runtime = env.with_flags("RUSTFLAGS", &RT_FLAGS, |env| {
             let mut args: Vec<String> = args.to_vec();
             // We need to build the standard library from source so that we propagate
             // `-Cpanic=abort` to `core` and `alloc`. Otherwise, we will use the prebuilt

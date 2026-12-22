@@ -316,7 +316,10 @@ impl BsanEnv {
     }
 
     pub fn check(&self, crate_dir: impl AsRef<OsStr>, args: &[String]) -> Result<()> {
-        self.cargo_cmd(crate_dir, "check").arg("--all-targets").args(args).run()?;
+        self.cargo_cmd(crate_dir, "check")
+            .args(["--profile=lint", "--all-targets"])
+            .args(args)
+            .run()?;
         Ok(())
     }
 
@@ -330,7 +333,10 @@ impl BsanEnv {
     }
 
     pub fn clippy(&self, crate_dir: impl AsRef<OsStr>, args: &[String]) -> Result<()> {
-        let mut cmd = self.cargo_cmd(crate_dir, "clippy").arg("--all-targets").args(args);
+        let mut cmd = self
+            .cargo_cmd(crate_dir, "clippy")
+            .args(["--profile=lint", "--all-targets"])
+            .args(args);
         if !args.iter().any(|s| s.as_str() == "--no-deps") {
             cmd = cmd.arg("--no-deps");
         };
