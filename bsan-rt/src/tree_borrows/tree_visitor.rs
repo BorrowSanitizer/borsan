@@ -201,6 +201,10 @@ where
 
 impl<NodeContinue, NodeApp, T> Drop for TreeVisitorStack<NodeContinue, NodeApp, T> {
     fn drop(&mut self) {
+        // FIXME: this should not be necessary. If we detect UB during a visit, then
+        // we should terminate the runtime such that it is irrelevant whether or not
+        // the stack is cleared because the program is about to terminate.
+        self.stack.clear();
         VISIT_STACK.replace(Some(mem::take(&mut self.stack)));
     }
 }
