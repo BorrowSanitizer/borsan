@@ -118,13 +118,13 @@ static AtomicOrdering addReleaseOrdering(AtomicOrdering A) {
   llvm_unreachable("Unknown ordering");
 }
 
-static Value *ptradd(IRBuilder<> &IRB, Value *Pointer, Value *Offset) {
+static GetElementPtrInst *ptradd(IRBuilder<> &IRB, Value *Pointer, Value *Offset) {
   if (match(Offset, m_Zero()))
     return Pointer;
   return IRB.CreateGEP(IRB.getInt8Ty(), Pointer, Offset);
 }
 
-static Value *ptrsub(IRBuilder<> &IRB, Value *Pointer, Value *Offset) {
+static GetElementPtrInst *ptrsub(IRBuilder<> &IRB, Value *Pointer, Value *Offset) {
   return ptradd(IRB, Pointer, IRB.CreateNeg(Offset));
 }
 
