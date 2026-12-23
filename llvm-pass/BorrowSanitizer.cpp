@@ -9,6 +9,7 @@
 #include "BorrowSanitizerPass.h"
 #include "InstrumentationPlan.h"
 #include "Retag.h"
+#include "llvm/ADT/PostOrderIterator.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
 #include "llvm/Analysis/GlobalsModRef.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
@@ -118,13 +119,13 @@ static AtomicOrdering addReleaseOrdering(AtomicOrdering A) {
   llvm_unreachable("Unknown ordering");
 }
 
-static GetElementPtrInst *ptradd(IRBuilder<> &IRB, Value *Pointer, Value *Offset) {
+static Value *ptradd(IRBuilder<> &IRB, Value *Pointer, Value *Offset) {
   if (match(Offset, m_Zero()))
     return Pointer;
   return IRB.CreateGEP(IRB.getInt8Ty(), Pointer, Offset);
 }
 
-static GetElementPtrInst *ptrsub(IRBuilder<> &IRB, Value *Pointer, Value *Offset) {
+static Value *ptrsub(IRBuilder<> &IRB, Value *Pointer, Value *Offset) {
   return ptradd(IRB, Pointer, IRB.CreateNeg(Offset));
 }
 
@@ -295,7 +296,6 @@ public:
     PtrTy = PointerType::getUnqual(*C);
     IntptrTy = DL->getIntPtrType(*C);
     ProvenanceTy = StructType::get(IntptrTy, PtrTy);
-    ProvenanceSize = ConstantInt::get(IntptrTy, kProvenanceSize);
   }
   bool instrumentModule(Module &M);
   bool instrumentFunction(Function &F, FunctionAnalysisManager &FAM,
@@ -334,7 +334,6 @@ private:
   const MemoryMapParams *MapParams;
 
   Type *ProvenanceTy = nullptr;
-  Value *ProvenanceSize = nullptr;
 
   /// Thread-local array used to pass the "tag" component of parameters'
   /// provenance.
@@ -1267,342 +1266,190 @@ PreservedAnalyses BorrowSanitizerPass::run(Module &M,
 
 namespace {
 
-// A pointer to a value on the shadow stack.
-// represented as a dynamic base with a static
-// negative offset.
-struct StackPtr {
-  StackPtr() {}
-  StackPtr(Value *Base) : Base(Base) {}
 
-  // Moves the pointer down by `Elems` elements of the given `ElemSize`.
-  void sub(IRBuilder<> &IRB, ElementCount Elems, uint64_t ElemSize,
-           Type *IntptrTy) {
-    ElementCount Bytes = Elems.multiplyCoefficientBy(ElemSize);
-    if (Bytes.isZero())
-      return;
-    if (Bytes.isScalable()) {
-      Value *Count = IRB.CreateElementCount(IntptrTy, Bytes);
-      Base = ptrsub(IRB, getPtr(IRB, IntptrTy), Count);
-      // We have merged the static offset into the base,
-      // so we need to reset it here.
-      Offset = 0;
-    } else {
-      Offset += Bytes.getFixedValue();
-    }
-    Cached = nullptr;
-  }
+class ShadowStackAllocator {
+// Every thread has a dedicated shadow region used 
+// to store the provenance of pointers that are 
+// accessible within the current stack frame. These
+// include pointers to stack allocations, which have
+// a lifetime tied to the current frame, as well as 
+// protected provenance values which need to have
+// their protectors removed when the function returns.
+// We also copy the provenance of pointers loaded into
+// registers into this region, so that they can be
+// visible to the garbage collector. 
 
-  // Subtracts the static offset from the base.
-  // This value is cached to avoid inserting redundant
-  // instrumentation
-  Value *getPtr(IRBuilder<> &IRB, Type *IntptrTy) {
-    if (!Cached)
-      Cached = ptrsub(IRB, Base, ConstantInt::get(IntptrTy, Offset));
-    return Cached;
-  }
+// There are three sections to this region. The static
+// section is at the top of the frame. There is a fixed
+// quantity of static slots. These include the slots for
+// roots, as well as `byval` and `alloca` provenance.
+// These slots are allocated once; for example, if an 
+// `alloca` is placed within a loop, its provenance will
+// be stored to the same slot each time. 
+//
+//             +-----------------------+  <-- `FrameTop`
+//          .- | roots                 |
+// static  -|  +-----------------------+  <-- `AllocaTop`
+//          '- | alloca, byval         |
+//             +-----------------------+  <-- `DynamicTop`
+// dynamic --- | protected             |
+//             +-----------------------+  <-- `FrameBottom`
+//
+// There can be any number of dynamic slots. These are used to 
+// store the provenance of function-entry retags. If a function
+// entry retag occurs within a loop, then it will allocate a new
+// slot every time it is executed.
 
-private:
-  Value *Base = nullptr;
-  uint64_t Offset = 0;
-  Value *Cached = nullptr;
-};
+Value *FrameTop = nullptr; 
+GetElementPtrInst *AllocaTop = nullptr;
+Value *DynamicTop = nullptr;
+AllocaInst *FrameBottom = nullptr;
 
-class SlotAllocator {
-  SlotAllocator(Type *IntptrTy, uint64_t SlotSize,
-                SmallVector<AllocaInst *> &Promoteable)
-      : IntptrTy(IntptrTy), SlotSize(SlotSize), Promoteable(Promoteable) {}
+// The number of slots at the bottom of the static region that we 
+// reserve for `alloca` and `byval` provenance.
+unsigned NumAllocaSlots = 0;
 
-private:
-  friend class ShadowStackAllocator;
-  // The integer type used for byte offsets.
-  Type *IntptrTy = nullptr;
-  // The width of a single slot, in bytes.
-  uint64_t SlotSize;
-  // We track the bottom of this section of the shadow stack with a single
-  // alloca that gets promoted to a register.
-  AllocaInst *GlobalShadowStackAlloc = nullptr;
-  // When we need to root an instruction to the shadow stack,
-  // we load the incoming shadow stack pointer at the beginning
-  // fo the block, and then offset it for each new slot that gets
-  // allocated in this block. At the end of the block, the value is
-  // stored back into the alloca.
-  DenseMap<BasicBlock *, StackPtr> Cursors;
+// At every point during a function, we need to keep track of how
+// many slots are currently in use. This is necessary for function
+// calls. We need to store the current value of the frame pointer
+// to `__bsan_shadow_stack`, so it can be read by the caller to
+// build its own shadow frame. We use a temporary `alloca` for this
+// purpose, which is lifted into a register when the function returns.
+AllocaInst *FramePtrSrc;
 
-  // All of the allocas that we insert can be promoted
-  // to registers.
-  SmallVector<AllocaInst *> &Promoteable;
+// We only know how many slots we need after we have visited the
+// entire function. When we need a slot, we insert a GEP with a
+// "dummy" offset value (0). We patch the correct offset in later.
+// Every root slot is allocated in this way. Slots for `allocas` and
+// dynamic slots are allocated by subtracting below one of these 
+// "dummy" root slots. 
+SmallVector<GetElementPtrInst *> RootSlots;
+Type *IntptrTy;
+  
+// Creates a "dummy" GEP-0 instruction for a slot.
+GetElementPtrInst *allocRootSlot(IRBuilder<> &IRB) {
+  auto *Offset = ConstantInt::get(IntptrTy, 0);
+  auto *RootSlot = IRB.CreateGEP(IRB.getInt8Ty(), FrameTop, Offset);
+  auto *RootGEP = static_cast<GetElementPtrInst*>(RootSlot);
+  RootSlots.push_back(RootGEP);
+  return RootGEP;
+}
 
-  // Creates an alloca in the entry block of the function, initialized to
-  // `Init`. The store is placed after `Init` if it is an instruction.
-  AllocaInst *createEntryAlloca(BasicBlock *BB, Value *Init) {
-    BasicBlock *EntryBB = &BB->getParent()->getEntryBlock();
-    IRBuilder<> EntryIRB(&EntryBB->front());
-    AllocaInst *EntryAlloc = EntryIRB.CreateAlloca(Init->getType());
-    Promoteable.push_back(EntryAlloc);
-    if (auto *InitInst = dyn_cast<Instruction>(Init))
-      EntryIRB.SetInsertPoint(InitInst->getNextNode());
-    EntryIRB.CreateStore(Init, EntryAlloc);
-    return EntryAlloc;
-  }
+uint64_t assignRootsSlots(Function &F) {
+  if (RootSlots.empty())
+    return 0;
 
-  // Returns the shadow stack offset for the current block.
-  StackPtr &getCurrentOffset(CycleInfo &CI, IRBuilder<> &IRB, Value *Top) {
-    BasicBlock *InsertBB = IRB.GetInsertBlock();
-    // Return the offset if we have already generated it.
-    auto It = Cursors.find(InsertBB);
-    if (It != Cursors.end()) {
-      return It->second;
-    }
-    // Otherwise, this could be the first time we allocate a slot. We need to
-    // ensure that the global stack offset is initialized to the top of the
-    // frame.
-    if (!GlobalShadowStackAlloc)
-      GlobalShadowStackAlloc = createEntryAlloca(InsertBB, Top);
+  DenseMap<BasicBlock *, SmallVector<GetElementPtrInst *, 4>> BlockSlots;
+  for (GetElementPtrInst *Slot : RootSlots)
+    BlockSlots[Slot->getParent()].push_back(Slot);
 
-    // If this block has a single predecessor, then we can use its
-    // outgoing cursor as our incoming one.
-    if (BasicBlock *PredBB = InsertBB->getSinglePredecessor()) {
-      auto CursorIt = Cursors.find(PredBB);
-      if (CursorIt != Cursors.end()) {
-        StackPtr Cursor = CursorIt->getSecond();
-        Cursors[InsertBB] = Cursor;
-        if (PredBB->getSingleSuccessor()) {
-          Cursors.erase(PredBB);
-        }
-        return Cursors[InsertBB];
+  uint64_t RegionSize = 0;
+  DenseMap<BasicBlock *, uint64_t> Outgoing;
+  for (BasicBlock *BB : ReversePostOrderTraversal<Function *>(&F)) {
+    uint64_t NumSlots = 0;
+    for (BasicBlock *PredBB : predecessors(BB))
+      NumSlots = std::max(NumSlots, Outgoing.lookup(PredBB));
+
+    auto It = BlockSlots.find(BB);
+    if (It != BlockSlots.end()) {
+      for (GetElementPtrInst *Slot : It->second){
+        int64_t Bytes = ++NumSlots * kProvenanceSize;
+        Slot->setOperand(1, ConstantInt::getSigned(IntptrTy, -Bytes));
       }
     }
-
-    // We have multiple incoming blocks. We need to load the current
-    // value of the stack pointer from the temporary "global" alloca,
-    // because the stack offsets of each incoming block could be different.
-    Value *Cursor;
-    Value *GlobalCursor =
-        IRB.CreateLoad(IRB.getPtrTy(), GlobalShadowStackAlloc);
-    if (CI.getCycle(InsertBB)) {
-      // We can enter this block more than once, so we need to cache the cursor
-      // that we assigned on the first visit. Otherwise, a loop will continue
-      // to push the shadow stack pointer downward.
-      Value *InitVal = ConstantPointerNull::get(IRB.getPtrTy());
-      AllocaInst *CachedCursorAlloc = createEntryAlloca(InsertBB, InitVal);
-      Value *CachedCursor = IRB.CreateLoad(IRB.getPtrTy(), CachedCursorAlloc);
-      Value *Flag = IRB.CreateICmpEQ(CachedCursor, InitVal);
-      Cursor = IRB.CreateSelect(Flag, GlobalCursor, CachedCursor);
-      IRB.CreateStore(Cursor, CachedCursorAlloc);
-    } else {
-      Cursor = GlobalCursor;
-    }
-    Cursors[InsertBB] = Cursor;
-    return Cursors[InsertBB];
+    Outgoing[BB] = NumSlots;
+    RegionSize = std::max(RegionSize, NumSlots);
   }
-
-  // Allocates the requested number of slots below `Top`, returning a pointer
-  // to the new bottom of the section.
-  Value *alloc(CycleInfo &CI, IRBuilder<> &IRB, ElementCount Elems,
-               Value *Top) {
-    StackPtr &Cursor = getCurrentOffset(CI, IRB, Top);
-    Cursor.sub(IRB, Elems, SlotSize, IntptrTy);
-    return Cursor.getPtr(IRB, IntptrTy);
-  }
-
-  Value *getStackPtr(CycleInfo &CI, IRBuilder<> &IRB, Value *Top) {
-    return getCurrentOffset(CI, IRB, Top).getPtr(IRB, IntptrTy);
-  }
-
-  void patch(DominatorTree &DT) {
-    if (!GlobalShadowStackAlloc)
-      return;
-    for (auto &[BB, Cursor] : Cursors) {
-      IRBuilder<> ExitIRB(BB->getTerminator());
-      ExitIRB.CreateStore(Cursor.getPtr(ExitIRB, IntptrTy),
-                          GlobalShadowStackAlloc);
-    }
-  }
-};
-
-// BorrowSanitizer uses a shadow stack to track the provenance values
-// that are accessible in memory and to pass provenance between functions.
-// The shadow stack has multiple regions, and each has a different purpose.
-//
-// |-----------------------|  <-- FrameHeaderTop
-// | static/byval allocas  |
-// |_______________________|
-// |                       |  <-- FnEntryTop
-// | function entry retags |
-// |_______________________|  <-- FrameHeaderBottom
-// |                       |
-// | all other slots       |
-// |_______________________|
-//
-// When we enter a function, we load the value of the shadow frame
-// pointer from a TLS variable (`__bsan_shadow_stack`). It points immediately
-// above the first provenance value associated with a parameter. We bump this
-// pointer down for each provenance value that we expect to receive, based on
-// the type signature of the function. Then, we bump it further to create slots
-// for each static allocation that we need to instrument. Function entry retags
-// receive a dedicated, fixed region on the stack, because the number of
-// protected tags is variable depending on the function (retagging can branch).
-// The end of this region is the end of the "frame header". All other kind of
-// shadow stack slots lie below this region.
-class ShadowStackAllocator {
-  // The integer type used for slot counts and byte offsets.
-  Type *IntptrTy;
-
-  // The size of a slot within the shadow stack.
-  Value *SlotSize;
-
-  // The number of stack slots allocated to store the provenance
-  // of allocations that live for the duration of the stack frame,
-  // and will be deallocated before the function returns.
-  unsigned NumStackAllocSlots = 0;
-
-  // A pointer to where the frame pointer is stored.
-  Value *FramePtrSrc;
-
-  // The top of the frame header.
-  Value *FrameHeaderTop = nullptr;
-
-  // Within the frame header, the start of the section containing
-  // the permissions associated with function-entry retags.
-  Value *FnEntryTop = nullptr;
-
-  // The bottom of the frame header (after params,
-  // static allocas, and function-entry retags).
-  Value *FrameHeaderBottom = nullptr;
-
-  // A helper struct, tracking the number of "regular" shadow
-  // stack slots that have been allocated.
-  SlotAllocator RegularSlots;
-
-  // A helper struct, tracking the number of "protected" shadow
-  // stack slots that have been allocated.
-  SlotAllocator FnEntrySlots;
-
-  static uint64_t getSlotWidth(Value *SlotSize) {
-    return cast<ConstantInt>(SlotSize)->getZExtValue();
-  }
-
-  Value *getSectionTop(IRBuilder<> &IRB, bool IsFnEntry) {
-    if (IsFnEntry) {
-      assert(FnEntryTop && "No function-entry slots available");
-      return FnEntryTop;
-    }
-    return getOrInitFrameHeaderBottom(IRB);
-  }
-
-  // Returns the specified slot allocator.
-  SlotAllocator &slotsFor(bool IsFnEntry) {
-    return IsFnEntry ? FnEntrySlots : RegularSlots;
-  }
+  return RegionSize;
+}
 
 public:
-  ShadowStackAllocator(Value *SlotSize, Value *FramePtrSrc,
-                       SmallVector<AllocaInst *> &Promoteable)
-      : IntptrTy(SlotSize->getType()), SlotSize(SlotSize),
-        FramePtrSrc(FramePtrSrc),
-        RegularSlots(IntptrTy, getSlotWidth(SlotSize), Promoteable),
-        FnEntrySlots(IntptrTy, getSlotWidth(SlotSize), Promoteable) {}
+  ShadowStackAllocator(Type *IntptrTy, AllocaInst *FramePtrSrc)
+      : IntptrTy(IntptrTy), FramePtrSrc(FramePtrSrc) {}
 
-  bool wasUsed() {
-    return FrameHeaderBottom && (FrameHeaderBottom != FrameHeaderTop);
+  // Returns true if the frame contains provenance for
+  // `alloca` or `byval` allocations, or protected pointers.
+  // In that case, before the function returns, we need to
+  // "pop" the shadow frame and deinitialize these provenance
+  // values. 
+  bool needsPop() { return NumAllocaSlots || FrameBottom; }
+
+  // Initializes the shadow frame. This must only be called
+  // once, at the start of instrumenting a function. 
+  void beginPrologue(Function &F) {
+    assert(!FrameTop && "The frame is already initialized");
+    BasicBlock &EntryBlock = F.getEntryBlock();
+    IRBuilder<> EntryIRB(&EntryBlock, EntryBlock.getFirstNonPHIIt());
+    
+    // Load the current value of the frame pointer and store it 
+    // into the temporary `alloca`.
+    FrameTop = EntryIRB.CreateLoad(EntryIRB.getPtrTy(), FramePtrSrc);
+
+    // The start of the `alloca` region and the start of the dynamic
+    // region are initialized to the same GEP from the top of the frame.
+    // This reflects that the size of this region of the frame will be
+    // zero if a function does not protect any provenance values or 
+    // allocate memory with `alloca` or `byval`.
+    AllocaTop = allocRootSlot(EntryIRB);
+    DynamicTop = AllocaTop;
   }
 
-  void allocateFnEntryRegion(IRBuilder<> &IRB, unsigned NumFnEntryRetags) {
-    FnEntryTop = getOrInitFrameHeaderBottom(IRB);
-    Value *Bytes =
-        ConstantInt::get(IntptrTy, NumFnEntryRetags * kProvenanceSize);
-    FrameHeaderBottom = ptrsub(IRB, FnEntryTop, Bytes);
-  }
-
-  void initFrameHeader(IRBuilder<> &IRB) {
-    BasicBlock *EntryBlock =
-        &IRB.GetInsertBlock()->getParent()->getEntryBlock();
-    IRBuilder<> EntryIRB(EntryBlock, EntryBlock->getFirstNonPHIIt());
-    FrameHeaderTop = EntryIRB.CreateLoad(EntryIRB.getPtrTy(), FramePtrSrc);
-    FrameHeaderBottom = FrameHeaderTop;
-  }
-
-  std::optional<Value *> getFrameHeaderTop() {
-    if (FrameHeaderTop) {
-      return FrameHeaderTop;
+  void endPrologue(IRBuilder<> &IRB, InstrumentationPlan &Plan) {
+    IRB.CreateStore(DynamicTop, FramePtrSrc);
+    if (Plan.getNumFnEntryRetags() > 0) {
+      BasicBlock &EntryBlock =
+          IRB.GetInsertBlock()->getParent()->getEntryBlock();
+      IRBuilder<> EntryIRB(&EntryBlock, EntryBlock.getFirstNonPHIIt());
+      FrameBottom = EntryIRB.CreateAlloca(EntryIRB.getPtrTy());
+      IRB.CreateStore(DynamicTop, FrameBottom);
     }
-    return std::nullopt;
   }
 
-  Value *getOrInitFrameHeaderTop(IRBuilder<> &IRB) {
-    if (!FrameHeaderTop) {
-      initFrameHeader(IRB);
-    }
-    return FrameHeaderTop;
+  // Returns a pointer to the top of the frame.
+  Value *getFrameTop() { 
+    return FrameTop; 
+  }
+  // Returns a pointer to the current bottom of the frame.
+  Value *getFrameBottom(IRBuilder<> &IRB) {
+    if (!FrameBottom)
+      return DynamicTop;
+    return IRB.CreateLoad(IRB.getPtrTy(), FrameBottom);
   }
 
-  std::optional<Value *> getFrameHeaderBottom() {
-    if (FrameHeaderBottom) {
-      return FrameHeaderBottom;
-    }
-    return std::nullopt;
+  // Allocates a slot for the provenance of a stack allocation.
+  // This includes allocas and byval arguments.
+  Value *allocStaticSlot(IRBuilder<> &IRB) {
+    DynamicTop = nextSlot(IRB, DynamicTop);
+    NumAllocaSlots += 1;
+    return DynamicTop;
   }
 
-  Value *getOrInitFrameHeaderBottom(IRBuilder<> &IRB) {
-    if (!FrameHeaderBottom) {
-      initFrameHeader(IRB);
-    }
-    return FrameHeaderBottom;
-  }
-
-  // Extends the frame header down by one provenance slot to store the
-  // provenance associated with a stack allocation. This includes allocas and
-  // byval arguments.
-  Value *getStackAllocSlot(IRBuilder<> &IRB) {
-    Value *Header = getOrInitFrameHeaderBottom(IRB);
-    FrameHeaderBottom = ptrsub(IRB, Header, SlotSize);
-    NumStackAllocSlots += 1;
-    return FrameHeaderBottom;
-  }
-
-  Value *getNumStackAllocSlots() {
-    return ConstantInt::get(IntptrTy, NumStackAllocSlots);
-  }
-
-  // Allocates one or more shadow stack slots from the requested section.
-  Value *bumpStackSlot(CycleInfo &CI, IRBuilder<> &IRB, bool IsFnEntry,
-                       ElementCount Elems = ElementCount::getFixed(1)) {
-    return slotsFor(IsFnEntry).alloc(CI, IRB, Elems,
-                                     getSectionTop(IRB, IsFnEntry));
-  }
-
-  // Allocates one or more shadow stack slots from the requested section.
-  Value *allocStackSlot(CycleInfo &CI, IRBuilder<> &IRB, bool IsFnEntry,
-                        ElementCount Elems = ElementCount::getFixed(1)) {
-
-    Value *Slot = bumpStackSlot(CI, IRB, IsFnEntry, Elems);
-    if (!IsFnEntry) {
-      // We need to update the bottom of the frame every time we allocate a
-      // slot, because arbitrary instructions can be lowered into calls to
-      // instrumented compiler-rt runtimes (e.g. __multi3, __udivti3,
-      // __floatuntidf) that will use the shadow stack. We do not do this for
-      // function-entry retags because they are a part of the frame header,
-      // which is eagerly initialized on function entry.
-      IRB.CreateStore(Slot, FramePtrSrc);
-    }
+  Value *allocDynamicSlot(IRBuilder<> &IRB) {
+    assert(FrameBottom && "No protected slots available");
+    Value *Slot = nextSlot(IRB, getFrameBottom(IRB));
+    IRB.CreateStore(Slot, FrameBottom);
+    // We need to update the bottom of the frame every time we allocate a
+    // protected slot, because arbitrary instructions can be lowered into
+    // calls to instrumented compiler-rt runtimes (e.g. __multi3, __udivti3,
+    // __floatuntidf) that will use the shadow stack.
+    IRB.CreateStore(Slot, FramePtrSrc);
     return Slot;
   }
 
-  // Returns a pointer to the bottom of the specified section of the
-  // shadow frame.
-  Value *getStackPtr(CycleInfo &CI, IRBuilder<> &IRB, bool IsFnEntry) {
-    return slotsFor(IsFnEntry).getStackPtr(CI, IRB,
-                                           getSectionTop(IRB, IsFnEntry));
+  Value *getNumAllocaSlots() { return ConstantInt::get(IntptrTy, NumAllocaSlots); }
+
+  Value *getNumDynamicSlots(IRBuilder<> &IRB) {
+    if (!FrameBottom)
+      return ConstantInt::get(IntptrTy, 0);
+    Type *SlotTy = ArrayType::get(IRB.getInt8Ty(), kProvenanceSize);
+    return IRB.CreatePtrDiff(SlotTy, DynamicTop, FrameBottom);
   }
 
-  Value *countFnEntrySlots(IRBuilder<> &IRB, Value *Bottom) {
-    Type *SlotTy = ArrayType::get(IRB.getInt8Ty(), getSlotWidth(SlotSize));
-    return IRB.CreatePtrDiff(SlotTy, FnEntryTop, Bottom);
-  }
-
-  void patch(DominatorTree &DT) {
-    RegularSlots.patch(DT);
-    FnEntrySlots.patch(DT);
+  // Resolves every placeholder, now that all of the slots are allocated.
+  void patch(Function &F, DominatorTree &DT) {
+    setOffset(FrameTop, assignRootSlots(F));
+    if (FrameBottom)
+      PromoteMemToReg(FrameBottom, DT);
   }
 };
 } // end anonymous namespace
@@ -1629,7 +1476,6 @@ class BorrowSanitizerVisitor : public InstVisitor<BorrowSanitizerVisitor> {
   // Cached analysis results
   const TargetLibraryInfo *TLI;
   DominatorTree &DT;
-  CycleInfo Cycles;
   InstrumentationPlan Plan;
 
   // The end of the prologue of the function, where we initialize our
@@ -1692,23 +1538,6 @@ class BorrowSanitizerVisitor : public InstVisitor<BorrowSanitizerVisitor> {
   // `__bsan_exit_gc_unsafe` on every exit from the function, to restore the
   // previous state.
   Value *GCEnterUninstFlag = nullptr;
-  // PHI nodes must be clustered at the beginning of a block. If a PHI Node
-  // can be re-entered, and it carries provenance, then we need to add a
-  // shadow stack slot for its contents so that they remain rooted during
-  // the backedge of a loop. We cache the location of the first non-PHI
-  // instruction at the beginning of the basic block. Each new shadow slot for
-  // a PHI node must be allocated starting at this location to ensure that
-  // earlier slots are allocated before later ones. If we dynamically computed
-  // the first non-PHI insertion point every time, then it would be
-  // different for each call, and we would allocate the slots for the last PHI
-  // node before the slots for the first one, leading to an SSA dominance
-  // violation.
-  DenseMap<BasicBlock *, Instruction *> PHISlotInsertPtrs;
-
-  // We create temporary allocas to store the shadow stack offset
-  // for each basic block. This lets us avoid implementing our own
-  // worklist algorithm for this purpose.
-  SmallVector<AllocaInst *> Promoteable;
 
 public:
   BorrowSanitizerVisitor(Function &F, BorrowSanitizer &BS,
@@ -1716,20 +1545,21 @@ public:
                          const StackSafetyGlobalInfo &SSGI)
       : F(F), BS(BS), TLI(&TLI), DT(DT), Plan(F, BS.DL, DT, SSGI), ProvMap(BS),
         VAHelper(createVarArgHelper(F, BS, *this)),
-        ShadowStack(BS.ProvenanceSize, BS.ProvStackTLS, Promoteable) {}
+        ShadowStack(BS.IntptrTy, BS.ProvStackTLS) {}
   void run() {
     DomTreeUpdater DTU(DT, DomTreeUpdater::UpdateStrategy::Lazy);
     EscapeEnumerator EE(F, "bsan_cleanup", true, &DTU);
     while (EE.Next()) { /* We want every exit block to pop the shadow frame. */
     }
     DTU.flush();
-    Cycles.compute(F);
 
+    CycleInfo Cycles;
+    Cycles.compute(F);
     Plan.build(Cycles);
 
     BasicBlock *EntryBlock = &F.getEntryBlock();
     IRBuilder<> EntryIRB(EntryBlock, EntryBlock->getFirstNonPHIIt());
-    initStack(EntryIRB);
+    initPrologue(EntryIRB);
 
     for (Instruction *I : Plan.instructions()) {
       if (auto Checks = Plan.hasChecks(I)) {
@@ -1754,8 +1584,7 @@ public:
 
     patchShadowPHINodes();
     ProvMap.patch(DT);
-    ShadowStack.patch(DT);
-    PromoteMemToReg(Promoteable, DT);
+    ShadowStack.patch(F, DT);
 
     // Add branches to the checks guarding compare-exchange instructions.
     DomTreeUpdater CmpXchgDTU(DT, DomTreeUpdater::UpdateStrategy::Lazy);
@@ -1788,7 +1617,7 @@ private:
       auto ShadowPtr = ProvenancePtr::getPtrToShadow(BS, IRB, Base, Alignment);
       Provenance Stored = ShadowPtr.load(BS, IRB, Elems, Ordering);
       Provenance Prov = checkSlotOffset(IRB, Stored, ShadowPtr.Shift);
-      Value *Slot = allocStackSlot(IRB, false);
+      Value *Slot = ShadowStack.allocStaticSlot(IRB);
       ProvenancePtr SlotPtr = ProvenancePtr::getPtr(BS, IRB, Slot);
       SlotPtr.store(BS, IRB, Prov);
       return Prov;
@@ -1882,7 +1711,7 @@ private:
 
   // Populates the array of argument provenance pointers and initializes the
   // start and end of the function prologue.
-  void initStack(IRBuilder<> &TopIRB) {
+  void initPrologue(IRBuilder<> &TopIRB) {
     // We use a `donothing` marker to separate the "prologue" of the function
     // from the rest of its body. This creates a dedicated insertion point for
     // instructions that require the shadow stack to be initialized and
@@ -1959,7 +1788,7 @@ private:
       }
     }
 
-    Value *HeaderBottom = ShadowStack.getOrInitFrameHeaderBottom(EntryIRB);
+    ShadowStack.beginPrologue(F);
 
     // We have computed the total number of shadow stack slots that
     // are associated with parameters. Now, if this function could be
@@ -1994,7 +1823,7 @@ private:
                      AtomicOrdering::NotAtomic);
 
       if (Info.AllocProv) {
-        Value *Slot = ShadowStack.getStackAllocSlot(EntryIRB);
+        Value *Slot = ShadowStack.allocStaticSlot(EntryIRB);
         auto SlotPtr = ProvenancePtr::getPtr(BS, EntryIRB, Slot);
         SlotPtr.store(BS, EntryIRB, *Info.AllocProv);
       }
@@ -2004,7 +1833,7 @@ private:
     // static allocas.
     for (auto *AI : Plan.allocas()) {
       NextNodeIRBuilder IRB(AI);
-      Value *Slot = ShadowStack.getStackAllocSlot(EntryIRB);
+      Value *Slot = ShadowStack.allocStaticSlot(EntryIRB);
       Provenance Prov;
       // If an `alloca` does not have a `lifetime.start`, then
       // its provenance is initialized at the beginning of the
@@ -2026,17 +1855,7 @@ private:
       }
     }
 
-    // We also need a dedicated region of the shadow stack
-    // for function-entry retags. The total number of function
-    // entry retags is variable, because they can happen across
-    // different branches. This is Rust-specific behavior.
-    ShadowStack.allocateFnEntryRegion(EntryIRB, Plan.getNumFnEntryRetags());
-
-    // We have initialized the frame header, but we have not updated
-    // the frame pointer to reflect it.
-    if (std::optional<Value *> FHB = ShadowStack.getFrameHeaderBottom()) {
-      EntryIRB.CreateStore(*FHB, BS.ProvStackTLS);
-    }
+    ShadowStack.endPrologue(EntryIRB, Plan);
   }
 
   void patchShadowPHINodes() {
@@ -2073,7 +1892,7 @@ private:
     RetagInfo RI(&CB);
     Value *ImArrayLen = getLayoutArrayLength(RI.ImArray);
     Value *PinArrayLen = getLayoutArrayLength(RI.PinArray);
-    Value *Slot = allocStackSlot(IRB, RI.isProtected());
+    Value *Slot = allocRetagSlot(IRB, RI);
     IRB.CreateCall(BS.BsanFuncRetag,
                    {SrcAddr, RI.Size, RI.Perms, RI.ImArray, ImArrayLen,
                     RI.PinArray, PinArrayLen, SrcProv.Tag, SrcProv.Info, Slot});
@@ -2092,7 +1911,7 @@ private:
       RetagInfo RI(&CB);
       Value *ImArrayLen = getLayoutArrayLength(RI.ImArray);
       Value *PinArrayLen = getLayoutArrayLength(RI.PinArray);
-      Value *Dest = allocStackSlot(IRB, RI.isProtected());
+      Value *Dest = allocRetagSlot(IRB, RI);
       IRB.CreateCall(BS.BsanFuncRetag,
                      {Ptr, RI.Size, RI.Perms, RI.ImArray, ImArrayLen,
                       RI.PinArray, PinArrayLen, Prov->Tag, Prov->Info, Dest});
@@ -2101,14 +1920,9 @@ private:
     }
   }
 
-  Value *bumpStackSlot(IRBuilder<> &IRB, bool IsFnEntry,
-                       ElementCount Elems = ElementCount::getFixed(1)) {
-    return ShadowStack.bumpStackSlot(Cycles, IRB, IsFnEntry, Elems);
-  }
-
-  Value *allocStackSlot(IRBuilder<> &IRB, bool IsFnEntry,
-                        ElementCount Elems = ElementCount::getFixed(1)) {
-    return ShadowStack.allocStackSlot(Cycles, IRB, IsFnEntry, Elems);
+  Value *allocRetagSlot(IRBuilder<> &IRB, RetagInfo &RI) {
+    return RI.isProtected() ? ShadowStack.allocDynamicSlot(IRB)
+                            : ShadowStack.allocStaticSlot(IRB);
   }
 
   std::optional<uint64_t> allocParamSlots(Type *Ty, uint64_t *SlotCounter) {
@@ -2132,10 +1946,6 @@ private:
   Value *getProvBytes(IRBuilder<> &IRB, ElementCount Elems) {
     return IRB.CreateElementCount(BS.IntptrTy,
                                   Elems.multiplyCoefficientBy(kProvenanceSize));
-  }
-
-  Value *getStackOffset(IRBuilder<> &IRB, bool IsFnEntry) {
-    return ShadowStack.getStackPtr(Cycles, IRB, IsFnEntry);
   }
 
   using InstVisitor<BorrowSanitizerVisitor>::visit;
@@ -2264,22 +2074,18 @@ private:
       }
     }
 
-    // If we have parameter provenance, then store it to the TLS array.
-    if (ShadowStack.getFrameHeaderTop().has_value()) {
-      Value *StackOffset;
-      if (CB.isMustTailCall()) {
-        // Now that we've popped the frame, we
-        // can clobber the current frame header.
-        StackOffset = ShadowStack.getOrInitFrameHeaderTop(Before);
-      } else {
-        // Always update the provenance stack before any non-musttail call,
-        // so the callee loads a valid frame top, even when there are
-        // no pointer args.
-        StackOffset = getStackOffset(Before, false);
-      }
-      Before.CreateStore(StackOffset, BS.ProvStackTLS);
+    if (CB.isMustTailCall()) {
+      // Now that we've popped the frame, we
+      // can clobber the current frame header.
+      Before.CreateStore(ShadowStack.getFrameTop(), BS.ProvStackTLS);
+    } else {
+      // Always update the provenance stack before any non-musttail call,
+      // so the callee loads a valid frame top, even when there are
+      // no pointer args.
+      Before.CreateStore(ShadowStack.getFrameBottom(Before), BS.ProvStackTLS);
     }
 
+    // If we have parameter provenance, then store it to the TLS array.
     for (auto [SlotIdx, NumSlots] : ParamGaps) {
       ProvenanceOffset Size(BS.IntptrTy, NumSlots * kMinProvAlignment.value());
       auto ParamSlot = ProvenancePtr::getParamSlot(BS, Before, SlotIdx);
@@ -2309,7 +2115,6 @@ private:
         BasicBlock *Src = II->getParent();
         BasicBlock *Dst = II->getNormalDest();
         BasicBlock *NewBB = SplitEdge(Src, Dst, &DT);
-        Cycles.splitCriticalEdge(Src, Dst, NewBB);
         NextInst = &NewBB->front();
       }
     } else {
@@ -2322,22 +2127,27 @@ private:
     Value *NumReturnProv = ConstantInt::get(BS.IntptrTy, 0);
     SmallVector<Value *> ReturnProvPtrs;
 
-    SmallVector<ProvenanceField> ReturnDesc =
-        BS.getProvenanceLayout(CB.getType());
-
+    SmallVector<ProvenanceField> ReturnDesc;
     // Only sized return types have provenance
-    if (CB.getType()->isSized()) {
-      // The callee stores return provenance above the frame pointer.
-      // so that it remains in view of the garbage collector. We need to
-      // bump our "view" of the stack pointer forward so that it matches
-      // what was set by the callee.
-      for (const auto &[Idx, Desc] : llvm::enumerate(ReturnDesc)) {
-        Value *Slot = bumpStackSlot(After, false, Desc.Elems);
-        ReturnProvPtrs.push_back(Slot);
+    if (CB.getType()->isSized())
+      ReturnDesc = BS.getProvenanceLayout(CB.getType());
+
+    // The callee stores return provenance immediately below the bottom of our
+    // frame, and leaves the frame pointer beneath it, so that it remains in
+    // view of the garbage collector.
+    if (!ReturnDesc.empty()) {
+      Value *FrameBottom = ShadowStack.getFrameBottom(After);
+      Value *ReturnBytes = ConstantInt::get(BS.IntptrTy, 0);
+      for (const ProvenanceField &Desc : ReturnDesc) {
+        ReturnBytes =
+            After.CreateAdd(ReturnBytes, getProvBytes(After, Desc.Elems));
+        ReturnProvPtrs.push_back(ptrsub(After, FrameBottom, ReturnBytes));
         Value *NumProv = After.CreateElementCount(BS.IntptrTy, Desc.Elems);
         NumReturnProv = After.CreateAdd(NumReturnProv, NumProv);
       }
     }
+
+    bool RestoreFramePtr = !ReturnProvPtrs.empty();
 
     // If we are returning from a possibly-uninstrumented function,
     // then we need need to validate the space on the shadow stack
@@ -2372,18 +2182,16 @@ private:
         // If we do not have any return provenance, then
         // we do not need to validate any part of the shadow stack
         // on return.
-        Value *Slot = getStackOffset(After, false);
         if (!ReturnProvPtrs.empty()) {
           After.CreateCall(BS.BsanFuncValidateRetval,
-                           {Marker, Slot, NumReturnProv});
+                           {Marker, ReturnProvPtrs.back(), NumReturnProv});
         }
-        // We always need to store the expected value of our stack pointer,
-        // which should sit below the return provenance. If our caller is
-        // instrumented, then we can guarantee that the stack pointer is in the
-        // correct spot, but if it is uninstrumented, then the stack pointer
-        // might be far below where we expect it to be, if we crossed back into
-        // instrumented code at some point.
-        After.CreateStore(Slot, BS.ProvStackTLS);
+        // We always need to restore the expected value of our stack pointer.
+        // If our callee is instrumented, then we can guarantee that the stack
+        // pointer is in the correct spot, but if it is uninstrumented, then the
+        // stack pointer might be far below where we expect it to be, if we
+        // crossed back into instrumented code at some point.
+        RestoreFramePtr = true;
       }
       // We always need to restore our boundary
       // marker to the value that it had before.
@@ -2415,10 +2223,15 @@ private:
     // Finally, load the return value's provenance from the shadow stack.
     for (const auto &[Idx, Ptr] : llvm::enumerate(ReturnProvPtrs)) {
       ElementCount Elems = ReturnDesc[Idx].Elems;
-      ProvenancePtr RetDest = ProvenancePtr::getPtr(BS, After, Ptr);
-      Provenance Prov = RetDest.load(BS, After, Elems);
+      ProvenancePtr RetSrc = ProvenancePtr::getPtr(BS, After, Ptr);
+      Provenance Prov = RetSrc.load(BS, After, Elems);
+      Value *Slot = ShadowStack.allocStaticSlot(After);
+      ProvenancePtr::getPtr(BS, After, Slot).store(BS, After, Prov);
       ProvMap.setProvenance({&CB, Idx}, Prov);
     }
+
+    if (RestoreFramePtr)
+      After.CreateStore(ShadowStack.getFrameBottom(After), BS.ProvStackTLS);
   }
 
   // Inline assembly might invoke a system call, which
@@ -2513,18 +2326,7 @@ private:
     // a basic block.
     BasicBlock *Parent = PN.getParent();
 
-    // Cache the insertion point, so that we always allocate new
-    // slots at the same location. This ensures that the slots for
-    // each PHI node are allocated in the same relative order as the PHI nodes.
-    // If we called `getFirstInsertionPt()` every time, then the insertion
-    // point would always be different for each successive slot, and we would
-    // end up allocating slots in reverse order. Each stack slot allocation
-    // increments the value of the counter for the previous allocation, so
-    // allocating in reverse order would violate SSA dominance, leading to a
-    // compilation error.
-    auto [It, _] =
-        PHISlotInsertPtrs.try_emplace(Parent, &*Parent->getFirstInsertionPt());
-    IRBuilder<> AfterPHI(It->second);
+    IRBuilder<> AfterPHI(Parent, Parent->getFirstInsertionPt());
 
     for (auto [Idx, Comp] : llvm::enumerate(Components)) {
       Provenance Prov =
@@ -2533,7 +2335,7 @@ private:
 
       // TODO: does every PHI node need to be
       // rooted in this way?
-      Value *Slot = allocStackSlot(AfterPHI, false);
+      Value *Slot = ShadowStack.allocStaticSlot(AfterPHI);
       ProvenancePtr SlotPtr = ProvenancePtr::getPtr(BS, AfterPHI, Slot);
       SlotPtr.store(BS, AfterPHI, Prov);
 
@@ -2959,13 +2761,12 @@ private:
   }
 
   void popFrame(IRBuilder<> &IRB, Value *RetVal = nullptr) {
-    if (ShadowStack.wasUsed()) {
-      Value *NumStackAllocs = ShadowStack.getNumStackAllocSlots();
-      Value *Start = ShadowStack.getStackPtr(Cycles, IRB, true);
-      Value *NumProtectors = ShadowStack.countFnEntrySlots(IRB, Start);
-
+    if (ShadowStack.needsPop()) {
+      Value *FrameBottom = ShadowStack.getFrameBottom(IRB);
+      Value *NumStackAllocs = ShadowStack.getNumAllocaSlots();
+      Value *NumProtectors = ShadowStack.getNumDynamicSlots(IRB);
       IRB.CreateCall(BS.BsanFuncPopFrame,
-                     {Start, NumProtectors, NumStackAllocs});
+                     {FrameBottom, NumProtectors, NumStackAllocs});
     }
 
     if (RetVal) {
@@ -2973,7 +2774,7 @@ private:
       SmallVector<ProvenanceField> ProvDesc =
           BS.getProvenanceLayout(RetVal->getType());
       if (!ProvDesc.empty()) {
-        Value *FrameTop = ShadowStack.getOrInitFrameHeaderTop(IRB);
+        Value *FrameTop = ShadowStack.getFrameTop();
         Value *ReturnBytes = ConstantInt::get(BS.IntptrTy, 0);
         for (const ProvenanceField &Desc : ProvDesc) {
           ReturnBytes =
@@ -2991,9 +2792,7 @@ private:
       }
     }
 
-    if (auto FrameTop = ShadowStack.getFrameHeaderTop()) {
-      IRB.CreateStore(FrameTop.value(), BS.ProvStackTLS);
-    }
+    IRB.CreateStore(ShadowStack.getFrameTop(), BS.ProvStackTLS);
   }
 
   void visitReturnInst(ReturnInst &I) {
