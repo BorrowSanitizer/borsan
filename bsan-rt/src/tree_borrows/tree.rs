@@ -154,6 +154,21 @@ impl LazyTree {
     }
 }
 
+bitflags::bitflags! {
+        /// Flags that determine the kind of permission created by a retag.
+    /// This must be kept in sync with the definition in `rustc_codegen_ssa`.
+    #[repr(C)]
+    #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+    pub struct NodeFlags: u8 {
+        /// If this node has been exposed to
+        /// pointer to integer conversion.
+        const EXPOSED = 1 << 0;
+        /// If this node is no longer reachable
+        /// anywhere in memory.
+        const DEAD = 1 << 1;
+    }
+}
+
 /// A node in the borrow tree. Each node is uniquely identified by a tag via
 /// the `nodes` map of `Tree`.
 #[derive(Clone, Debug)]
@@ -175,8 +190,7 @@ pub struct Node {
     /// in cases where there is no location state yet. See `foreign_access_skipping.rs`,
     /// and `LocationState::idempotent_foreign_access` for more information
     default_initial_idempotent_foreign_access: IdempotentForeignAccess,
-    /// Whether a wildcard access could happen through this node.
-    pub is_exposed: bool,
+    pub flags: NodeFlags,
     /// If the node is currently protected.
     pub protector_kind: Option<ProtectorKind>,
     /// Number of live references to this node. Always accessed under the
@@ -197,6 +211,10 @@ impl Node {
     /// How this node should be referred to by an error message.
     fn error_node(&self) -> ErrorNode<'_> {
         ErrorNode { info: &self.debug_info, protector: self.protector_kind }
+    }
+
+    pub fn is_exposed(&self) -> bool {
+        return self.flags.contains(NodeFlags::EXPOSED);
     }
 }
 
@@ -305,7 +323,7 @@ impl LocationState {
 
             // We need to update the wildcard state, if the permission
             // of an exposed pointer changes.
-            if node.is_exposed {
+            if node.is_exposed() {
                 let access_level = self.permission.strongest_allowed_local_access(protected);
                 exposed_cache.update_exposure(nodes, idx, old_access_level, access_level);
             }
@@ -466,7 +484,7 @@ impl EagerTree {
                     default_initial_perm: root_default_perm,
                     // The root may never be skipped, all accesses will be local.
                     default_initial_idempotent_foreign_access: IdempotentForeignAccess::None,
-                    is_exposed: false,
+                    flags: NodeFlags::empty(),
                     protector_kind: None,
                     refcount: RefCount::default(),
                     debug_info,
@@ -675,7 +693,7 @@ impl EagerTree {
             let node = self.nodes.get(idx).unwrap();
             // A nonzero refcount means the tag is reachable again and will re-enter a zero-count
             // table once it drops back to zero; an exposed node can never be pruned.
-            if node.refcount.get() != 0 || node.is_exposed {
+            if node.refcount.get() != 0 || node.is_exposed() {
                 continue;
             }
             if !self.try_remove_node(global_ctx, idx, compact) {
@@ -695,7 +713,7 @@ impl EagerTree {
     /// means it is still in the tree and must be revisited; see [`Self::dead_persisting`].
     fn try_remove_node(&mut self, ctx: &GlobalCtx, idx: UniIndex, compact: bool) -> bool {
         let node = self.nodes.get(idx).unwrap();
-        debug_assert!(node.refcount.get() == 0 && !node.is_exposed);
+        debug_assert!(node.refcount.get() == 0 && !node.is_exposed());
         let parent = node.parent;
         // Branches are mutually exclusive on child count: `can_be_replaced_by_single_child`
         // only yields `Some` for exactly one child, and `can_be_replaced_by_children` only
@@ -780,7 +798,7 @@ impl LocationTree {
                 continue;
             }
             stack.extend_from_slice(node.children.as_slice());
-            if node.is_exposed {
+            if node.is_exposed() {
                 min_tag = match min_tag {
                     Some(prev) if prev < node.tag => Some(prev),
                     _ => Some(node.tag),
@@ -1044,7 +1062,7 @@ impl LocationTree {
                 let perm = entry.or_insert(node.default_location_state());
 
                 // We only count exposed nodes through which an access could happen.
-                if node.is_exposed
+                if node.is_exposed()
                     && perm.permission.strongest_allowed_local_access(protected).allows(access_kind)
                     && max_local_tag.is_none_or(|max_local_tag| max_local_tag >= node.tag)
                 {
@@ -1331,7 +1349,7 @@ impl Tree for EagerTree {
                 children: SmallVec::default(),
                 default_initial_perm: outside_perm,
                 default_initial_idempotent_foreign_access: default_strongest_idempotent,
-                is_exposed: false,
+                flags: NodeFlags::empty(),
                 protector_kind: protector,
                 refcount: RefCount::default(),
                 debug_info: NodeDebugInfo::new(new_tag, outside_perm, span),
@@ -1584,8 +1602,8 @@ impl Tree for EagerTree {
     fn expose_tag(&mut self, tag: BorTag, protected: bool) {
         let id = self.tag_mapping.get(&tag).unwrap();
         let node = self.nodes.get_mut(id).unwrap();
-        if !node.is_exposed {
-            node.is_exposed = true;
+        if !node.is_exposed() {
+            node.flags.insert(NodeFlags::EXPOSED);
             let node = self.nodes.get(id).unwrap();
 
             for (_, loc) in self.locations.iter_mut_all() {

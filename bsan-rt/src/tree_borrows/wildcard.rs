@@ -6,6 +6,7 @@ use super::data_structures::{UniIndex, UniValMap};
 use super::perms::AccessKind;
 use super::tree::{AccessRelatedness, Node};
 use crate::BorTag;
+use crate::tree_borrows::tree::NodeFlags;
 
 /// Represents the maximum access level that is possible.
 ///
@@ -195,8 +196,8 @@ impl EagerTree {
     pub fn expose_tag(&mut self, tag: BorTag, protected: bool) {
         let id = self.tag_mapping.get(&tag).unwrap();
         let node = self.nodes.get_mut(id).unwrap();
-        if !node.is_exposed {
-            node.is_exposed = true;
+        if !node.is_exposed() {
+            node.flags.insert(NodeFlags::EXPOSED);
             let node = self.nodes.get(id).unwrap();
 
             for (_, loc) in self.locations.iter_mut_all() {
@@ -226,7 +227,7 @@ impl EagerTree {
         // We check if the node is already exposed, as we don't want to expose any
         // nodes which aren't already exposed.
         let node = self.nodes.get(idx).unwrap();
-        if node.is_exposed {
+        if node.is_exposed() {
             for (_, loc) in self.locations.iter_mut_all() {
                 let perm = loc
                     .perms

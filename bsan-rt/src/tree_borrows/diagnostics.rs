@@ -697,7 +697,7 @@ impl DisplayRepr {
         ) {
             let node = tree.nodes.get(idx).unwrap();
             let name = node.debug_info.name.clone();
-            let exposed = node.is_exposed;
+            let exposed = node.is_exposed();
             let protector_kind = node.protector_kind;
             let children_sorted = {
                 let mut children = node.children.iter().cloned().collect::<Vec<_>>();
