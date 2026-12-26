@@ -667,7 +667,7 @@ mod spurious_read {
     }
 
     #[test]
-    // `Reserved { conflicted: false }` and `Reserved { conflicted: true }` are properly indistinguishable
+    // `ReservedFrz` and `ReservedFrzConf` are properly indistinguishable
     // under the conditions where we want to insert a spurious read.
     fn reserved_aliased_protected_indistinguishable() {
         let source = LocStateProtPair {

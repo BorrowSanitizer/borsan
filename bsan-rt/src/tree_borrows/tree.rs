@@ -229,14 +229,15 @@ impl Drop for VisitCounter {
 }
 
 /// Relative position of the access
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessRelatedness {
     /// The access happened either through the node itself or one of
     /// its transitive children.
-    LocalAccess,
+    LocalAccess = 0,
     /// The access happened through this nodes ancestor or through
     /// a sibling/cousin/uncle/etc.
-    ForeignAccess,
+    ForeignAccess = 1,
 }
 
 impl AccessRelatedness {

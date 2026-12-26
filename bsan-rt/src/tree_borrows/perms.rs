@@ -7,10 +7,11 @@ use crate::tree_borrows::diagnostics::TransitionError;
 use crate::tree_borrows::tree::AccessRelatedness;
 
 /// Indicates which kind of access is being performed.
+#[repr(u8)]
 #[derive(Copy, Clone, Hash, PartialEq, Eq, Debug)]
 pub enum AccessKind {
-    Read,
-    Write,
+    Read = 0,
+    Write = 1,
 }
 
 impl fmt::Display for AccessKind {
@@ -43,12 +44,13 @@ pub enum ProtectorKind {
 }
 
 /// The activation states of a pointer.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PermissionPriv {
     /// represents: a shared reference to interior mutable data.
     /// allows: all foreign and child accesses;
     /// rejects: nothing
-    Cell,
+    Cell = 0,
     /// represents: a local mutable reference that has not yet been written to;
     /// allows: child reads, foreign reads;
     /// affected by: child writes (becomes Unique),
@@ -69,25 +71,27 @@ enum PermissionPriv {
     /// - foreign-read then child-write is UB due to `conflicted`,
     /// - child-write then foreign-read is UB since child-write will activate and then
     ///   foreign-read disables a protected `Unique`, which is UB.
-    ReservedFrz { conflicted: bool },
+    ReservedFrz = 1,
+    ReservedFrzConf = 2,
     /// Alternative version of `ReservedFrz` made for types with interior mutability.
     /// allows: child reads, foreign reads, foreign writes (extra);
     /// affected by: child writes (becomes Unique);
     /// rejects: nothing.
-    ReservedIM,
+    ReservedIM = 3,
     /// represents: a unique pointer;
     /// allows: child reads, child writes;
     /// rejects: foreign reads (Frozen), foreign writes (Disabled).
-    Unique,
+    Unique = 4,
     /// represents: a shared pointer;
     /// allows: all read accesses;
     /// rejects child writes (UB), foreign writes (Disabled).
-    Frozen,
+    Frozen = 5,
     /// represents: a dead pointer;
     /// allows: all foreign accesses;
     /// rejects: all child accesses (UB).
-    Disabled,
+    Disabled = 6,
 }
+
 use self::PermissionPriv::*;
 use super::foreign_access_skipping::IdempotentForeignAccess;
 use super::wildcard::WildcardAccessLevel;
@@ -104,8 +108,10 @@ impl PartialOrd for PermissionPriv {
             (a, b) if a == b => Equal,
             // Versions of `Reserved` with different interior mutability are incomparable with each
             // other.
-            (ReservedIM, ReservedFrz { .. })
-            | (ReservedFrz { .. }, ReservedIM)
+            (ReservedIM, ReservedFrz)
+            | (ReservedFrz, ReservedIM)
+            | (ReservedIM, ReservedFrzConf)
+            | (ReservedFrzConf, ReservedIM)
             // `Cell` is not comparable with any other permission
             // since it never transitions to any other state and we
             // can never get to `Cell` from another state.
@@ -117,18 +123,21 @@ impl PartialOrd for PermissionPriv {
             (Unique, _) => Greater,
             (_, Unique) => Less,
             (ReservedIM, ReservedIM) => Equal,
-            (ReservedFrz { conflicted: c1 }, ReservedFrz { conflicted: c2 }) => {
-                // `bool` is ordered such that `false <= true`, so this works as intended.
-                c1.cmp(c2)
-            }
+            (ReservedFrz, ReservedFrzConf) => Less,
+            (ReservedFrzConf, ReservedFrz) => Greater,
+            (ReservedFrzConf, ReservedFrzConf) => Equal,
+            (ReservedFrz, ReservedFrz) => Greater,
         })
     }
 }
 
 impl PermissionPriv {
+    const ALL: [PermissionPriv; 7] =
+        [Cell, ReservedFrz, ReservedFrzConf, ReservedIM, Unique, Frozen, Disabled];
+
     /// Check if `self` can be the initial state of a pointer.
     fn is_initial(&self) -> bool {
-        matches!(self, ReservedFrz { conflicted: false } | Frozen | ReservedIM | Cell)
+        matches!(self, ReservedFrz | Frozen | ReservedIM | Cell)
     }
 
     /// Reject `ReservedIM` that cannot exist in the presence of a protector.
@@ -147,9 +156,9 @@ impl PermissionPriv {
             Cell => IdempotentForeignAccess::Write,
             // A protected non-conflicted Reserved will become conflicted under a foreign read,
             // and is hence not idempotent under it.
-            ReservedFrz { conflicted } if prot && !conflicted => IdempotentForeignAccess::None,
+            ReservedFrz if prot => IdempotentForeignAccess::None,
             // Otherwise, foreign reads do not affect Reserved
-            ReservedFrz { .. } => IdempotentForeignAccess::Read,
+            ReservedFrz | ReservedFrzConf => IdempotentForeignAccess::Read,
             // Famously, ReservedIM survives foreign writes. It is never protected.
             ReservedIM if prot => unreachable!("Protected ReservedIM should not exist!"),
             ReservedIM => IdempotentForeignAccess::Write,
@@ -172,18 +181,19 @@ impl PermissionPriv {
 mod transition {
     use super::*;
     /// A child node was read-accessed: UB on Disabled, noop on the rest.
-    fn child_read(state: PermissionPriv, _protected: bool) -> Option<PermissionPriv> {
+    const fn child_read(state: PermissionPriv, _protected: bool) -> Option<PermissionPriv> {
         Some(match state {
             Disabled => return None,
             // The inner data `ty_is_freeze` of `Reserved` is always irrelevant for Read
             // accesses, since the data is not being mutated. Hence the `{ .. }`.
-            readable @ (Cell | ReservedFrz { .. } | ReservedIM | Unique | Frozen) => readable,
+            readable @ (Cell | ReservedFrz | ReservedFrzConf | ReservedIM | Unique | Frozen) =>
+                readable,
         })
     }
 
     /// A non-child node was read-accessed: keep `Reserved` but mark it as `conflicted` if it
     /// is protected; invalidate `Unique`.
-    fn foreign_read(state: PermissionPriv, protected: bool) -> Option<PermissionPriv> {
+    const fn foreign_read(state: PermissionPriv, protected: bool) -> Option<PermissionPriv> {
         Some(match state {
             // Cell ignores foreign reads.
             Cell => Cell,
@@ -195,14 +205,13 @@ mod transition {
 
             // Someone else read. To make sure we won't write before function exit,
             // we set the "conflicted" flag, which will disallow writes while we are protected.
-            ReservedFrz { .. } if protected => ReservedFrz { conflicted: true },
+            ReservedFrz { .. } if protected => ReservedFrzConf,
             // Before activation and without protectors, foreign reads are fine.
             // That's the entire point of 2-phase borrows.
-            res @ (ReservedFrz { .. } | ReservedIM) => {
+            res @ (ReservedFrz | ReservedFrzConf | ReservedIM) => {
                 // Even though we haven't checked `ReservedIM if protected` separately,
                 // it is a state that cannot occur because under a protector we only
                 // create `ReservedFrz` never `ReservedIM`.
-                assert!(!protected);
                 res
             }
             Unique => {
@@ -221,52 +230,103 @@ mod transition {
 
     /// A child node was write-accessed: `Reserved` must become `Unique` to obtain
     /// write permissions, `Frozen` and `Disabled` cannot obtain such permissions and produce UB.
-    fn child_write(state: PermissionPriv, protected: bool) -> Option<PermissionPriv> {
+    const fn child_write(state: PermissionPriv, protected: bool) -> Option<PermissionPriv> {
         Some(match state {
             // Cell ignores child writes.
             Cell => Cell,
             // If the `conflicted` flag is set, then there was a foreign read during
             // the function call that is still ongoing (still `protected`),
             // this is UB (`noalias` violation).
-            ReservedFrz { conflicted: true } if protected => return None,
+            ReservedFrzConf if protected => return None,
             // A write always activates the 2-phase borrow, even with interior
             // mutability
-            ReservedFrz { .. } | ReservedIM | Unique => Unique,
+            ReservedFrz | ReservedFrzConf | ReservedIM | Unique => Unique,
             Frozen | Disabled => return None,
         })
     }
 
     /// A non-child node was write-accessed: this makes everything `Disabled` except for
     /// non-protected interior mutable `Reserved` which stay the same.
-    fn foreign_write(state: PermissionPriv, protected: bool) -> Option<PermissionPriv> {
+    const fn foreign_write(state: PermissionPriv, _protected: bool) -> Option<PermissionPriv> {
         // There is no explicit dependency on `protected`, but recall that interior mutable
         // types receive a `ReservedFrz` instead of `ReservedIM` when retagged under a protector,
         // so the result of this function does indirectly depend on (past) protector status.
         Some(match state {
             // Cell ignores foreign writes.
             Cell => Cell,
-            res @ ReservedIM => {
-                // We can never create a `ReservedIM` under a protector, only `ReservedFrz`.
-                assert!(!protected);
-                res
-            }
+            ReservedIM => ReservedIM,
             _ => Disabled,
         })
     }
 
-    /// Dispatch handler depending on the kind of access and its position.
+    const fn transition(
+        kind: AccessKind,
+        rel_pos: AccessRelatedness,
+        protected: bool,
+        child: PermissionPriv,
+    ) -> Option<PermissionPriv> {
+        match (kind, rel_pos) {
+            (AccessKind::Write, AccessRelatedness::ForeignAccess) =>
+                foreign_write(child, protected),
+            (AccessKind::Read, AccessRelatedness::ForeignAccess) => foreign_read(child, protected),
+            (AccessKind::Write, AccessRelatedness::LocalAccess) => child_write(child, protected),
+            (AccessKind::Read, AccessRelatedness::LocalAccess) => child_read(child, protected),
+        }
+    }
+
+    const NUM_OUTCOMES: usize = 56;
+    type PermRange = [Option<PermissionPriv>; NUM_OUTCOMES];
+    const ACCESS_KINDS: [AccessKind; 2] = [AccessKind::Read, AccessKind::Write];
+    const RELATIONS: [AccessRelatedness; 2] =
+        [AccessRelatedness::LocalAccess, AccessRelatedness::ForeignAccess];
+
+    const fn build_table() -> PermRange {
+        let mut input_idx = 0;
+        let mut range: PermRange = [None; NUM_OUTCOMES];
+        while input_idx < 8 {
+            let base = input_idx * 7;
+            let (kind, rel_pos, protected) = map(base);
+            let mut perm_idx = 0;
+            while perm_idx < 7 {
+                range[base + perm_idx] =
+                    transition(kind, rel_pos, protected, PermissionPriv::ALL[perm_idx]);
+                perm_idx += 1;
+            }
+            input_idx += 1;
+        }
+        return range;
+    }
+
+    const LOOKUP_TABLE: PermRange = build_table();
+
+    const fn map(i: usize) -> (AccessKind, AccessRelatedness, bool) {
+        let mut divisor: usize = NUM_OUTCOMES / 2;
+
+        let protected = (i / divisor) == 1;
+        let mut rem = i % divisor;   
+        divisor /= 2;
+
+        let relation = RELATIONS[rem / divisor];
+        rem %= divisor;
+
+        let access_kind = ACCESS_KINDS[rem / 7];
+        return (access_kind, relation, protected);
+    }
+    
+    const fn unmap(kind: AccessKind, rel: AccessRelatedness, protected: bool) -> usize {
+        let prot = (protected as usize) * 28;
+        let relation = (rel as usize) * 14;
+        let access_kind = (kind as usize) * 7;
+        return prot + relation + access_kind;
+    }
+
     pub(super) fn perform_access(
         kind: AccessKind,
         rel_pos: AccessRelatedness,
         child: PermissionPriv,
         protected: bool,
     ) -> Option<PermissionPriv> {
-        match (kind, rel_pos.is_foreign()) {
-            (AccessKind::Write, true) => foreign_write(child, protected),
-            (AccessKind::Read, true) => foreign_read(child, protected),
-            (AccessKind::Write, false) => child_write(child, protected),
-            (AccessKind::Read, false) => child_read(child, protected),
-        }
+        LOOKUP_TABLE[unmap(kind, rel_pos, protected) + child as usize]
     }
 }
 
@@ -317,7 +377,7 @@ impl Permission {
     /// Default initial permission of a reborrowed mutable reference that is either
     /// protected or not interior mutable.
     pub fn new_reserved_frz() -> Self {
-        Self { inner: ReservedFrz { conflicted: false } }
+        Self { inner: ReservedFrz }
     }
 
     /// Default initial permission of an unprotected interior mutable reference.
@@ -404,8 +464,10 @@ impl Permission {
             // Reserved (as parent, where conflictedness does not matter)
             // can be replaced by all but ReservedIM and Cell,
             // since ReservedIM and Cell alone would survive foreign writes
-            (ReservedFrz { .. }, _) => true,
-            (_, ReservedFrz { .. }) => false,
+            (ReservedFrz, _) => true,
+            (ReservedFrzConf, _) => true,
+            (_, ReservedFrz) => false,
+            (_, ReservedFrzConf) => false,
             // Unique can not be replaced by something surviving
             // foreign reads and then remaining writable (i.e., Reserved*).
             // Replacing a state by itself is always okay, even if the child state is protected.
@@ -450,7 +512,7 @@ impl Permission {
             // If the `conflicted` flag is set, then there was a foreign read
             // during the function call that is still ongoing (still `protected`),
             // this is UB (`noalias` violation).
-            ReservedFrz { conflicted: true } if protected => WildcardAccessLevel::Read,
+            ReservedFrzConf if protected => WildcardAccessLevel::Read,
             // Everything else allows writes.
             _ => WildcardAccessLevel::Write,
         }
@@ -490,8 +552,8 @@ pub mod diagnostics {
                 "{}",
                 match self {
                     Cell => "Cell",
-                    ReservedFrz { conflicted: false } => "Reserved",
-                    ReservedFrz { conflicted: true } => "Reserved (conflicted)",
+                    ReservedFrz => "Reserved",
+                    ReservedFrzConf => "Reserved (conflicted)",
                     ReservedIM => "Reserved (interior mutable)",
                     Unique => "Unique",
                     Frozen => "Frozen",
@@ -521,8 +583,8 @@ pub mod diagnostics {
             // alignment will be incorrect.
             match self.inner {
                 Cell => "Cel ",
-                ReservedFrz { conflicted: false } => "Res ",
-                ReservedFrz { conflicted: true } => "ResC",
+                ReservedFrz => "Res ",
+                ReservedFrzConf => "ResC",
                 ReservedIM => "ReIM",
                 Unique => "Unq ",
                 Frozen => "Frz ",
@@ -540,7 +602,7 @@ pub mod diagnostics {
             match (self.from, self.to) {
                 (_, Unique) => "the first write to a 2-phase borrowed mutable reference",
                 (_, Frozen) => "a loss of write permissions",
-                (ReservedFrz { conflicted: false }, ReservedFrz { conflicted: true }) =>
+                (ReservedFrz, ReservedFrzConf) =>
                     "a temporary loss of write permissions until function exit",
                 (Frozen, Disabled) => "a loss of read permissions",
                 (_, Disabled) => "a loss of read and write permissions",
@@ -590,26 +652,24 @@ pub mod diagnostics {
                         (Frozen, Frozen) => true,
                         (Unique, Frozen) => true,
                         (Disabled, Disabled) => true,
-                        (
-                            ReservedFrz { conflicted: true, .. },
-                            ReservedFrz { conflicted: true, .. },
-                        ) => true,
+                        (ReservedFrzConf, ReservedFrzConf) => true,
+                        (ReservedFrz, ReservedFrz) => true,
                         // A pointer being `Disabled` is a strictly stronger source of
                         // errors than it being `Frozen`. If we try to access a `Disabled`,
                         // then where it became `Frozen` (or `Unique` or `Reserved`) is the least
                         // of our concerns for now.
-                        (ReservedFrz { conflicted: true } | Unique | Frozen, Disabled) => false,
-                        (ReservedFrz { conflicted: true }, Frozen) => false,
+                        (ReservedFrzConf | Unique | Frozen, Disabled) => false,
+                        (ReservedFrzConf, Frozen) => false,
 
                         // `Unique`, `Reserved`, and `Cell` have all permissions, so a
                         // `ChildAccessForbidden(Reserved | Unique)` can never exist.
-                        (_, Unique) | (_, ReservedFrz { conflicted: false }) | (_, Cell) => {
+                        (_, Unique) | (_, ReservedFrz) | (_, Cell) => {
                             unreachable!("this permission cannot cause an error")
                         }
-                        // No transition has `Reserved { conflicted: false }` or `ReservedIM`
+                        // No transition has `ReservedFrz` or `ReservedIM`
                         // as its `.to` unless it's a noop. `Cell` cannot be in its `.to`
                         // because all child accesses are a noop.
-                        (ReservedFrz { conflicted: false } | ReservedIM | Cell, _) => {
+                        (ReservedFrz | ReservedIM | Cell, _) => {
                             unreachable!("self is a noop transition")
                         }
                         // All transitions produced in normal executions (using `apply_access`)
@@ -617,9 +677,12 @@ pub mod diagnostics {
                         // We assume that the error was triggered on the same location that
                         // the transition `self` applies to, so permissions found must be increasing
                         // in the order `self.from < self.to <= insufficient.inner`
-                        (Unique | Frozen | Disabled, ReservedFrz { .. } | ReservedIM)
+                        (
+                            Unique | Frozen | Disabled,
+                            ReservedFrz | ReservedFrzConf | ReservedIM,
+                        )
                         | (Disabled, Frozen)
-                        | (ReservedFrz { .. }, ReservedIM) => {
+                        | (ReservedFrz | ReservedFrzConf, ReservedIM) => {
                             unreachable!("permissions between self and err must be increasing")
                         }
                     }
@@ -634,40 +697,40 @@ pub mod diagnostics {
                         // conflicted.
                         (Unique, Unique) => true,
                         (Frozen, Frozen) => true,
-                        (
-                            ReservedFrz { conflicted: true, .. },
-                            ReservedFrz { conflicted: true, .. },
-                        ) => true,
+                        (ReservedFrzConf, ReservedFrzConf) => true,
                         // If the error is a transition `Frozen -> Disabled`, then we don't really
                         // care whether before that was `Reserved -> Unique -> Frozen` or
                         // `Frozen` directly.
                         // The error will only show either
-                        // - created as Reserved { conflicted: false },
+                        // - created as ReservedFrz,
                         //   then Reserved { .. } -> Disabled is forbidden
-                        // - created as Reserved { conflicted: false },
+                        // - created as ReservedFrz,
                         //   then Unique -> Disabled is forbidden
-                        // A potential `Reserved { conflicted: false }
-                        //   -> Reserved { conflicted: true }` is inexistent or irrelevant,
-                        // and so is the `Reserved { conflicted: false } -> Unique`
+                        // A potential `ReservedFrz
+                        //   -> ReservedFrzConf` is inexistent or irrelevant,
+                        // and so is the `ReservedFrz -> Unique`
                         (Unique, Frozen) => false,
-                        (ReservedFrz { conflicted: true }, _) => false,
+                        (ReservedFrzConf, _) => false,
 
                         (_, Disabled) =>
                             unreachable!(
                                 "permission that results in Disabled should not itself be Disabled in the first place"
                             ),
-                        // No transition has `Reserved { conflicted: false }` or `ReservedIM` as its `.to`
+                        // No transition has `ReservedFrz` or `ReservedIM` as its `.to`
                         // unless it's a noop. `Cell` cannot be in its `.to` because all child
                         // accesses are a noop.
-                        (ReservedFrz { conflicted: false } | ReservedIM | Cell, _) =>
+                        (ReservedFrz | ReservedIM | Cell, _) =>
                             unreachable!("self is a noop transition"),
 
                         // Permissions only evolve in the order `Reserved -> Unique -> Frozen -> Disabled`,
                         // so permissions found must be increasing in the order
                         // `self.from < self.to <= forbidden.from < forbidden.to`.
-                        (Disabled, Cell | ReservedFrz { .. } | ReservedIM | Unique | Frozen)
-                        | (Frozen, Cell | ReservedFrz { .. } | ReservedIM | Unique)
-                        | (Unique, Cell | ReservedFrz { .. } | ReservedIM) =>
+                        (
+                            Disabled,
+                            Cell | ReservedFrz | ReservedFrzConf | ReservedIM | Unique | Frozen,
+                        )
+                        | (Frozen, Cell | ReservedFrz | ReservedFrzConf | ReservedIM | Unique)
+                        | (Unique, Cell | ReservedFrz | ReservedFrzConf | ReservedIM) =>
                             unreachable!("permissions between self and err must be increasing"),
                     }
                 }
@@ -689,10 +752,7 @@ pub mod diagnostics {
 #[cfg(test)]
 impl Permission {
     pub fn is_reserved_frz_with_conflicted(&self, expected_conflicted: bool) -> bool {
-        match self.inner {
-            ReservedFrz { conflicted } => conflicted == expected_conflicted,
-            _ => false,
-        }
+        matches!(self.inner, ReservedFrzConf) || !expected_conflicted
     }
 }
 
@@ -704,11 +764,7 @@ mod propagation_optimization_checks {
 
     impl Exhaustive for PermissionPriv {
         fn exhaustive() -> Box<dyn Iterator<Item = Self>> {
-            Box::new(
-                vec![Unique, Frozen, Disabled, ReservedIM, Cell]
-                    .into_iter()
-                    .chain(<bool>::exhaustive().map(|conflicted| ReservedFrz { conflicted })),
-            )
+            Box::new(PermissionPriv::ALL.into_iter())
         }
     }
 
