@@ -179,6 +179,6 @@ jobs:
           with:
             account: borrowsanitizer
             token: ${{ secrets.GITHUB_TOKEN }}
-            image-names: bsan
+            image-names: borsan
             cut-off: 1months
             tag-selection: both
