@@ -375,7 +375,7 @@ unsafe extern "C" fn __bsan_alloc_stack_impl(
 unsafe extern "C" fn __bsan_dealloc_stack_impl(prov: Provenance, span: Span) {
     debug_bsan!("dealloc_stack", core::ptr::null::<c_void>(), prov);
     let ctx = unsafe { global_ctx() };
-    prov.dealloc_stack(ctx, span);
+    prov.dealloc_stack(ctx, span).report(span);
 }
 
 /// Records that a pointer's provenance has been exposed (e.g. via a
