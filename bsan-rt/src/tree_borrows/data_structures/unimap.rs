@@ -9,6 +9,7 @@
 //! a tuple `(UniKeyMap<K>, Vec<UniValMap<V>>)` is much more efficient than
 //! the equivalent `Vec<HashMap<K, V>>` it represents if all maps have similar
 //! sets of keys.
+
 use alloc::vec::Vec;
 use core::fmt::{self, Debug};
 use core::hash::Hash;
@@ -52,15 +53,8 @@ pub struct UniKeyMap<K> {
     deassigned: Vec<u32>,
 }
 
-/// From UniIndex to V
-#[cfg(feature = "smallvec-valmap")]
-#[derive(Debug, Clone, Eq)]
-pub struct UniValMap<V> {
-    data: SmallVec<[Option<V>; INLINE_CAP]>,
-}
 
 /// From UniIndex to V
-#[cfg(not(feature = "smallvec-valmap"))]
 #[derive(Debug, Clone, Eq)]
 pub struct UniValMap<V> {
     /// The mapping data. Thanks to Vec we get both fast accesses, and
@@ -69,13 +63,6 @@ pub struct UniValMap<V> {
 }
 
 impl<V: PartialEq> UniValMap<V> {
-    /// Exact equality of two maps.
-    /// Less accurate but faster than `equivalent`, mostly because
-    /// of the fast path when the lengths are different.
-    pub fn identical(&self, other: &Self) -> bool {
-        self.data == other.data
-    }
-
     /// Equality up to trailing `None`s of two maps, i.e.
     /// do they represent the same mapping ?
     pub fn equivalent(&self, other: &Self) -> bool {
@@ -139,7 +126,7 @@ where
 
     /// If it exists, the index this key maps to.
     pub fn get(&self, key: &K) -> Option<UniIndex> {
-        self.mapping.get(key).map(|&idx| UniIndex(unsafe { NonZeroU32::new_unchecked(idx) }))
+        self.mapping.get(key).map(|&idx| UniIndex::from_index(idx))
     }
 
     /// Either get a previously existing entry, or create a new one if it
@@ -180,11 +167,6 @@ where
 }
 
 impl<V> UniValMap<V> {
-    /// Whether this index has an associated value.
-    pub fn contains_idx(&self, idx: UniIndex) -> bool {
-        self.data.get(idx.index()).and_then(Option::as_ref).is_some()
-    }
-
     /// Reserve enough space to insert the value at the right index.
     fn extend_to_length(&mut self, len: usize) {
         if len > self.data.len() {
@@ -198,7 +180,7 @@ impl<V> UniValMap<V> {
 
     /// Assign a value to the index. Permanently overwrites any previous value.
     pub fn insert(&mut self, idx: UniIndex, val: V) {
-        self.extend_to_length(idx.index());
+        self.extend_to_length(idx.index() + 1);
         self.data[idx.index()] = Some(val)
     }
 
@@ -223,19 +205,6 @@ impl<V> UniValMap<V> {
         mem::swap(&mut res, &mut self.data[idx.index()]);
         res
     }
-
-    /// Returns true if the map is empty.
-    pub fn is_empty(&self) -> bool {
-        self.data.iter().all(|v| v.is_none())
-    }
-
-    /// Iterates over all key-value pairs in the map.
-    pub fn iter(&self) -> impl Iterator<Item = (UniIndex, &V)> {
-        self.data
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| v.as_ref().map(|r| (UniIndex::from_index(i), r)))
-    }
 }
 
 /// An access to a single value of the map.
@@ -258,10 +227,6 @@ impl<'a, V> UniEntry<'a, V> {
             *self.inner = Some(default);
         }
         self.inner.as_mut().unwrap()
-    }
-
-    pub fn get(&self) -> Option<&V> {
-        self.inner.as_ref()
     }
 }
 
@@ -376,17 +341,8 @@ mod tests {
     #[test]
     fn test_sizes() {
         use crate::tree_borrows::tree::{LocationState, Node};
-        assert_eq!(core::mem::size_of::<Node>(), 144);
+        assert_eq!(core::mem::size_of::<Node>(), 136);
         assert_eq!(core::mem::size_of::<LocationState>(), 3);
-        #[cfg(feature = "smallvec-valmap")]
-        {
-            assert_eq!(core::mem::size_of::<UniValMap<Node>>(), 2576);
-            assert_eq!(core::mem::size_of::<UniValMap<LocationState>>(), 64);
-        }
-        #[cfg(not(feature = "smallvec-valmap"))]
-        {
-            assert_eq!(core::mem::size_of::<UniValMap<Node>>(), 24);
-            assert_eq!(core::mem::size_of::<UniValMap<Node>>(), 24);
-        }
+        assert_eq!(core::mem::size_of::<UniValMap<Node>>(), 24);
     }
 }
