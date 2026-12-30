@@ -62,23 +62,23 @@ impl NewPermission {
                     if is_protected || frozen {
                         // We also use this for protected `Box<UnsafeCell>` as otherwise adding
                         // `noalias` would not be sound.
-                        Permission::new_reserved_frz()
+                        Permission::ReservedFrz
                     } else {
-                        Permission::new_reserved_im()
+                        Permission::ReservedIM
                     }
                 // Mutable references
                 } else {
                     if is_protected || frozen {
                         // We also use this for protected `&mut UnsafeCell` as otherwise adding
                         // `noalias` would not be sound.
-                        Permission::new_reserved_frz()
+                        Permission::ReservedFrz
                     } else {
-                        Permission::new_reserved_im()
+                        Permission::ReservedIM
                     }
                 }
             // Shared references
             } else {
-                if frozen { Permission::new_frozen() } else { Permission::new_cell() }
+                if frozen { Permission::Frozen } else { Permission::Cell }
             }
         };
 

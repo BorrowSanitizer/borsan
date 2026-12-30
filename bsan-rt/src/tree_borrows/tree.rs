@@ -467,7 +467,7 @@ impl EagerTree {
     pub fn new(root_tag: BorTag, size: Size, span: Span) -> Self {
         // The root has `Disabled` as the default permission,
         // so that any access out of bounds is invalid.
-        let root_default_perm = Permission::new_disabled();
+        let root_default_perm = Permission::Disabled;
         let mut tag_mapping = UniKeyMap::default();
         let root_idx = tag_mapping.insert(root_tag);
         let nodes = {
@@ -500,10 +500,7 @@ impl EagerTree {
             // was a write that initialized these to `Unique`.
             perms.insert(
                 root_idx,
-                LocationState::new_accessed(
-                    Permission::new_unique(),
-                    IdempotentForeignAccess::None,
-                ),
+                LocationState::new_accessed(Permission::Unique, IdempotentForeignAccess::None),
             );
             let exposed_cache = ExposedCache::default();
             DedupRangeMap::new(size, LocationTree { perms, exposed_cache })

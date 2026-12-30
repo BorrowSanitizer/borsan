@@ -469,7 +469,7 @@ impl AccessGuard<'_> {
 
         let mut inside_perms = DedupRangeMap::new(
             retag_info.size,
-            LocationState::new_accessed(Permission::new_disabled(), IdempotentForeignAccess::None),
+            LocationState::new_accessed(Permission::Disabled, IdempotentForeignAccess::None),
         );
 
         let mut cursor = Size::ZERO;

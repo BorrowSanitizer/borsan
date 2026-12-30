@@ -46,7 +46,7 @@ pub enum ProtectorKind {
 /// The activation states of a pointer.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum PermissionPriv {
+pub enum Permission {
     /// represents: a shared reference to interior mutable data.
     /// allows: all foreign and child accesses;
     /// rejects: nothing
@@ -91,17 +91,16 @@ enum PermissionPriv {
     /// rejects: all child accesses (UB).
     Disabled = 6,
 }
-
-use self::PermissionPriv::*;
+use self::Permission::*;
 use super::foreign_access_skipping::IdempotentForeignAccess;
 use super::wildcard::WildcardAccessLevel;
 
-impl PartialOrd for PermissionPriv {
-    /// PermissionPriv is ordered by the reflexive transitive closure of
+impl PartialOrd for Permission {
+    /// Permission is ordered by the reflexive transitive closure of
     /// `Reserved(conflicted=false) < Reserved(conflicted=true) < Unique < Frozen < Disabled`.
     /// `Reserved` that have incompatible `ty_is_freeze` are incomparable to each other.
     /// This ordering matches the reachability by transitions, as asserted by the exhaustive test
-    /// `permissionpriv_partialord_is_reachability`.
+    /// `Permission_partialord_is_reachability`.
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         use Ordering::*;
         Some(match (self, other) {
@@ -131,26 +130,44 @@ impl PartialOrd for PermissionPriv {
     }
 }
 
-impl PermissionPriv {
-    const ALL: [PermissionPriv; 7] =
+impl Permission {
+    pub const ALL: [Permission; 7] =
         [Cell, ReservedFrz, ReservedFrzConf, ReservedIM, Unique, Frozen, Disabled];
 
     /// Check if `self` can be the initial state of a pointer.
-    fn is_initial(&self) -> bool {
+    pub fn is_initial(&self) -> bool {
         matches!(self, ReservedFrz | Frozen | ReservedIM | Cell)
+    }
+
+    pub fn is_disabled(&self) -> bool {
+        matches!(self, Disabled)
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        matches!(self, Frozen)
+    }
+
+    pub fn is_reserved_im(&self) -> bool {
+        matches!(self, ReservedIM)
+    }
+
+    pub fn is_cell(&self) -> bool {
+        matches!(self, Cell)
     }
 
     /// Reject `ReservedIM` that cannot exist in the presence of a protector.
     #[cfg(test)]
-    fn compatible_with_protector(&self) -> bool {
+    pub fn compatible_with_protector(&self) -> bool {
         // FIXME(TB-Cell): It is unclear what to do here.
         // `Cell` will occur with a protector but won't provide the guarantees
         // of noalias (it will fail the `protected_enforces_noalias` test).
         !matches!(self, ReservedIM | Cell)
     }
 
-    /// See `foreign_access_skipping.rs`. Computes the SIFA of a permission.
-    fn strongest_idempotent_foreign_access(&self, prot: bool) -> IdempotentForeignAccess {
+    /// Returns the strongest foreign action this node survives (without change),
+    /// where `prot` indicates if it is protected.
+    /// See `foreign_access_skipping`
+    pub fn strongest_idempotent_foreign_access(&self, prot: bool) -> IdempotentForeignAccess {
         match self {
             // Cell survives any foreign access
             Cell => IdempotentForeignAccess::Write,
@@ -181,7 +198,7 @@ impl PermissionPriv {
 mod transition {
     use super::*;
     /// A child node was read-accessed: UB on Disabled, noop on the rest.
-    const fn child_read(state: PermissionPriv, _protected: bool) -> Option<PermissionPriv> {
+    const fn child_read(state: Permission, _protected: bool) -> Option<Permission> {
         Some(match state {
             Disabled => return None,
             // The inner data `ty_is_freeze` of `Reserved` is always irrelevant for Read
@@ -193,7 +210,7 @@ mod transition {
 
     /// A non-child node was read-accessed: keep `Reserved` but mark it as `conflicted` if it
     /// is protected; invalidate `Unique`.
-    const fn foreign_read(state: PermissionPriv, protected: bool) -> Option<PermissionPriv> {
+    const fn foreign_read(state: Permission, protected: bool) -> Option<Permission> {
         Some(match state {
             // Cell ignores foreign reads.
             Cell => Cell,
@@ -230,7 +247,7 @@ mod transition {
 
     /// A child node was write-accessed: `Reserved` must become `Unique` to obtain
     /// write permissions, `Frozen` and `Disabled` cannot obtain such permissions and produce UB.
-    const fn child_write(state: PermissionPriv, protected: bool) -> Option<PermissionPriv> {
+    const fn child_write(state: Permission, protected: bool) -> Option<Permission> {
         Some(match state {
             // Cell ignores child writes.
             Cell => Cell,
@@ -247,7 +264,7 @@ mod transition {
 
     /// A non-child node was write-accessed: this makes everything `Disabled` except for
     /// non-protected interior mutable `Reserved` which stay the same.
-    const fn foreign_write(state: PermissionPriv, _protected: bool) -> Option<PermissionPriv> {
+    const fn foreign_write(state: Permission, _protected: bool) -> Option<Permission> {
         // There is no explicit dependency on `protected`, but recall that interior mutable
         // types receive a `ReservedFrz` instead of `ReservedIM` when retagged under a protector,
         // so the result of this function does indirectly depend on (past) protector status.
@@ -263,8 +280,8 @@ mod transition {
         kind: AccessKind,
         rel_pos: AccessRelatedness,
         protected: bool,
-        child: PermissionPriv,
-    ) -> Option<PermissionPriv> {
+        child: Permission,
+    ) -> Option<Permission> {
         match (kind, rel_pos) {
             (AccessKind::Write, AccessRelatedness::ForeignAccess) =>
                 foreign_write(child, protected),
@@ -275,7 +292,7 @@ mod transition {
     }
 
     const NUM_OUTCOMES: usize = 56;
-    type PermRange = [Option<PermissionPriv>; NUM_OUTCOMES];
+    type PermRange = [Option<Permission>; NUM_OUTCOMES];
     const ACCESS_KINDS: [AccessKind; 2] = [AccessKind::Read, AccessKind::Write];
     const RELATIONS: [AccessRelatedness; 2] =
         [AccessRelatedness::LocalAccess, AccessRelatedness::ForeignAccess];
@@ -289,7 +306,7 @@ mod transition {
             let mut perm_idx = 0;
             while perm_idx < 7 {
                 range[base + perm_idx] =
-                    transition(kind, rel_pos, protected, PermissionPriv::ALL[perm_idx]);
+                    transition(kind, rel_pos, protected, Permission::ALL[perm_idx]);
                 perm_idx += 1;
             }
             input_idx += 1;
@@ -323,92 +340,23 @@ mod transition {
     pub(super) fn perform_access(
         kind: AccessKind,
         rel_pos: AccessRelatedness,
-        child: PermissionPriv,
+        child: Permission,
         protected: bool,
-    ) -> Option<PermissionPriv> {
+    ) -> Option<Permission> {
         LOOKUP_TABLE[unmap(kind, rel_pos, protected) + child as usize]
     }
-}
-
-/// Public interface to the state machine that controls read-write permissions.
-/// This is the "private `enum`" pattern.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd)]
-pub struct Permission {
-    inner: PermissionPriv,
 }
 
 /// Transition from one permission to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PermTransition {
-    from: PermissionPriv,
-    to: PermissionPriv,
+    from: Permission,
+    to: Permission,
 }
 
 impl Permission {
-    /// Check if `self` can be the initial state of a pointer.
-    pub fn is_initial(&self) -> bool {
-        self.inner.is_initial()
-    }
-    /// Check if `self` is the terminal state of a pointer (is `Disabled`).
-    pub fn is_disabled(&self) -> bool {
-        self.inner == Disabled
-    }
-    /// Check if `self` is the never-allow-writes-again state of a pointer (is `Frozen`).
-    pub fn is_frozen(&self) -> bool {
-        self.inner == Frozen
-    }
-
-    /// Check if `self` is the shared-reference-to-interior-mutable-data state of a pointer.
-    pub fn is_cell(&self) -> bool {
-        self.inner == Cell
-    }
-
-    /// Check if `self` is the not-yet-written-to state of an interior mutable pointer.
-    pub fn is_reserved_im(&self) -> bool {
-        self.inner == ReservedIM
-    }
-
-    /// Default initial permission of the root of a new tree at inbounds positions.
-    /// Must *only* be used for the root, this is not in general an "initial" permission!
-    pub fn new_unique() -> Self {
-        Self { inner: Unique }
-    }
-
-    /// Default initial permission of a reborrowed mutable reference that is either
-    /// protected or not interior mutable.
-    pub fn new_reserved_frz() -> Self {
-        Self { inner: ReservedFrz }
-    }
-
-    /// Default initial permission of an unprotected interior mutable reference.
-    pub fn new_reserved_im() -> Self {
-        Self { inner: ReservedIM }
-    }
-
-    /// Default initial permission of a reborrowed shared reference.
-    pub fn new_frozen() -> Self {
-        Self { inner: Frozen }
-    }
-
-    /// Default initial permission of  the root of a new tree at out-of-bounds positions.
-    /// Must *only* be used for the root, this is not in general an "initial" permission!
-    pub fn new_disabled() -> Self {
-        Self { inner: Disabled }
-    }
-
-    /// Default initial permission of a shared reference to interior mutable data.
-    pub fn new_cell() -> Self {
-        Self { inner: Cell }
-    }
-
-    /// Reject `ReservedIM` that cannot exist in the presence of a protector.
-    #[cfg(test)]
-    pub fn compatible_with_protector(&self) -> bool {
-        self.inner.compatible_with_protector()
-    }
-
     pub fn associated_access(&self) -> Option<AccessKind> {
-        match self.inner {
+        match self {
             // Do not do perform access if it is a `Cell`, as this
             // can cause data races when using thread-safe data types.
             Cell => None,
@@ -419,7 +367,7 @@ impl Permission {
 
     /// What kind of access to perform before releasing the protector.
     pub fn protector_end_access(&self) -> Option<AccessKind> {
-        match self.inner {
+        match self {
             // Do not do perform access if it is a `Cell`, as this
             // can cause data races when using thread-safe data types.
             Cell => None,
@@ -428,14 +376,13 @@ impl Permission {
         }
     }
 
-    /// Apply the transition to the inner PermissionPriv.
+    /// Apply the transition to the inner Permission.
     pub fn perform_access(
         kind: AccessKind,
         rel_pos: AccessRelatedness,
-        old_perm: Self,
+        old_state: Self,
         protected: bool,
     ) -> Option<PermTransition> {
-        let old_state = old_perm.inner;
         transition::perform_access(kind, rel_pos, old_state, protected)
             .map(|new_state| PermTransition { from: old_state, to: new_state })
     }
@@ -450,7 +397,7 @@ impl Permission {
     /// This method is only sound if the parent is not protected. We never attempt to
     /// remove protected parents.
     pub fn can_be_replaced_by_child(self, child: Self) -> bool {
-        match (self.inner, child.inner) {
+        match (self, child) {
             // Cell allows all transitions.
             (Cell, _) => true,
             // Cell is the most permissive, nothing can be replaced by Cell.
@@ -490,21 +437,13 @@ impl Permission {
     ///  parent by a `ReservedIM` child. (`Cell` children survive foreign writes too, but a
     /// `ReservedIM` parent can never be replaced by `Cell` in the first place.)
     pub fn can_be_replaced_by_children(self, child: Self) -> bool {
-        self.can_be_replaced_by_child(child)
-            && !(self.inner == ReservedIM && child.inner == ReservedIM)
-    }
-
-    /// Returns the strongest foreign action this node survives (without change),
-    /// where `prot` indicates if it is protected.
-    /// See `foreign_access_skipping`
-    pub fn strongest_idempotent_foreign_access(&self, prot: bool) -> IdempotentForeignAccess {
-        self.inner.strongest_idempotent_foreign_access(prot)
+        self.can_be_replaced_by_child(child) && !(self == ReservedIM && child == ReservedIM)
     }
 
     /// Returns the strongest access allowed that is local to this node without
     /// causing UB (only considers possible transitions to this permission).
     pub fn strongest_allowed_local_access(&self, protected: bool) -> WildcardAccessLevel {
-        match self.inner {
+        match self {
             // Everything except disabled can be accessed by read access.
             Disabled => WildcardAccessLevel::None,
             // Frozen references cannot be written to by a child.
@@ -534,7 +473,7 @@ impl PermTransition {
 
     /// Extract result of a transition (checks that the starting point matches).
     pub fn applied(self, starting_point: Permission) -> Option<Permission> {
-        (starting_point.inner == self.from).then_some(Permission { inner: self.to })
+        (starting_point == self.from).then_some(self.to)
     }
 
     /// Determines if this transition would disable the permission.
@@ -545,7 +484,7 @@ impl PermTransition {
 
 pub mod diagnostics {
     use super::*;
-    impl fmt::Display for PermissionPriv {
+    impl fmt::Display for Permission {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             write!(
                 f,
@@ -569,19 +508,13 @@ pub mod diagnostics {
         }
     }
 
-    impl fmt::Display for Permission {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "{}", self.inner)
-        }
-    }
-
     impl Permission {
         /// Abbreviated name of the permission (uniformly 3 letters for nice alignment).
         pub fn short_name(self) -> &'static str {
             // Make sure there are all of the same length as each other
             // and also as `diagnostics::DisplayFmtPermission.uninit` otherwise
             // alignment will be incorrect.
-            match self.inner {
+            match self {
                 Cell => "Cel ",
                 ReservedFrz => "Res ",
                 ReservedFrzConf => "ResC",
@@ -648,7 +581,7 @@ pub mod diagnostics {
                     // but ignore unrelated permissions.
                     // This eliminates transitions like `Unique -> Frozen`
                     // when the error is a failed `Read`.
-                    match (self.to, insufficient.inner) {
+                    match (self.to, insufficient) {
                         (Frozen, Frozen) => true,
                         (Unique, Frozen) => true,
                         (Disabled, Disabled) => true,
@@ -692,7 +625,7 @@ pub mod diagnostics {
                     // but ignore what came before.
                     // This eliminates transitions like `Reserved -> Unique`
                     // when the error is a `Frozen -> Disabled`.
-                    match (self.to, before_disabled.inner) {
+                    match (self.to, before_disabled) {
                         // We absolutely want to know where it was activated/frozen/marked
                         // conflicted.
                         (Unique, Unique) => true,
@@ -744,7 +677,7 @@ pub mod diagnostics {
         /// Meant only for diagnostics, use `applied` in non-diagnostics
         /// code, which also checks that the starting point matches the current state.
         pub fn endpoint(&self) -> Permission {
-            Permission { inner: self.to }
+            self.to
         }
     }
 }
@@ -752,7 +685,7 @@ pub mod diagnostics {
 #[cfg(test)]
 impl Permission {
     pub fn is_reserved_frz_with_conflicted(&self, expected_conflicted: bool) -> bool {
-        matches!(self.inner, ReservedFrzConf) || !expected_conflicted
+        matches!(self, ReservedFrzConf) || !expected_conflicted
     }
 }
 
@@ -762,15 +695,9 @@ mod propagation_optimization_checks {
     pub use super::*;
     use crate::helpers::FxHashSet;
 
-    impl Exhaustive for PermissionPriv {
-        fn exhaustive() -> Box<dyn Iterator<Item = Self>> {
-            Box::new(PermissionPriv::ALL.into_iter())
-        }
-    }
-
     impl Exhaustive for Permission {
         fn exhaustive() -> Box<dyn Iterator<Item = Self>> {
-            Box::new(PermissionPriv::exhaustive().map(|inner| Self { inner }))
+            Box::new(Permission::ALL.into_iter())
         }
     }
 
@@ -793,7 +720,7 @@ mod propagation_optimization_checks {
     // Even if the protector has disappeared.
     fn all_transitions_idempotent() {
         use transition::*;
-        for old in PermissionPriv::exhaustive() {
+        for old in Permission::exhaustive() {
             for (old_protected, new_protected) in <(bool, bool)>::exhaustive() {
                 // Protector can't appear out of nowhere: either the permission was
                 // created with a protector (`old_protected = true`) and it then may
@@ -824,7 +751,7 @@ mod propagation_optimization_checks {
         use transition::*;
         let old_access = AccessKind::Write;
         let new_access = AccessKind::Read;
-        for old in PermissionPriv::exhaustive() {
+        for old in Permission::exhaustive() {
             for [old_protected, new_protected] in <[bool; 2]>::exhaustive() {
                 precondition!(old_protected || !new_protected);
                 if old_protected {
@@ -847,7 +774,7 @@ mod propagation_optimization_checks {
     #[rustfmt::skip]
     fn permission_sifa_is_correct() {
         // Tests that `strongest_idempotent_foreign_access` is correct. See `foreign_access_skipping.rs`.
-        for perm in PermissionPriv::exhaustive() {
+        for perm in Permission::exhaustive() {
             // Assert that adding a protector makes it less idempotent.
             if perm.compatible_with_protector() {
                 assert!(perm.strongest_idempotent_foreign_access(true) <= perm.strongest_idempotent_foreign_access(false));
@@ -871,13 +798,13 @@ mod propagation_optimization_checks {
     }
 
     #[test]
-    // Check that all transitions are consistent with the order on PermissionPriv,
+    // Check that all transitions are consistent with the order on Permission,
     // i.e. Reserved -> Unique -> Frozen -> Disabled
-    fn permissionpriv_partialord_is_reachability() {
+    fn permission_partialord_is_reachability() {
         let reach = {
-            let mut reach = FxHashSet::<(PermissionPriv, PermissionPriv)>::default();
+            let mut reach = FxHashSet::<(Permission, Permission)>::default();
             // One-step transitions + reflexivity
-            for start in PermissionPriv::exhaustive() {
+            for start in Permission::exhaustive() {
                 reach.insert((start, start));
                 for (access, rel) in <(AccessKind, AccessRelatedness)>::exhaustive() {
                     for prot in bool::exhaustive() {
@@ -894,7 +821,7 @@ mod propagation_optimization_checks {
             let mut finished = false;
             while !finished {
                 finished = true;
-                for [start, mid, end] in <[PermissionPriv; 3]>::exhaustive() {
+                for [start, mid, end] in <[Permission; 3]>::exhaustive() {
                     if reach.contains(&(start, mid))
                         && reach.contains(&(mid, end))
                         && !reach.contains(&(start, end))
@@ -907,7 +834,7 @@ mod propagation_optimization_checks {
             reach
         };
         // Check that it matches `<`
-        for [p1, p2] in <[PermissionPriv; 2]>::exhaustive() {
+        for [p1, p2] in <[Permission; 2]>::exhaustive() {
             let le12 = p1 <= p2;
             let reach12 = reach.contains(&(p1, p2));
             assert!(

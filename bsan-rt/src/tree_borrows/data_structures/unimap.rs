@@ -53,7 +53,6 @@ pub struct UniKeyMap<K> {
     deassigned: Vec<u32>,
 }
 
-
 /// From UniIndex to V
 #[derive(Debug, Clone, Eq)]
 pub struct UniValMap<V> {

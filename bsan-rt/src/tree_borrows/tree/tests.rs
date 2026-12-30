@@ -675,14 +675,14 @@ mod spurious_read {
             x: LocStateProt {
                 // For the tests, the strongest idempotent foreign access does not matter, so we use `Default::default`
                 state: LocationState::new_accessed(
-                    Permission::new_frozen(),
+                    Permission::Frozen,
                     IdempotentForeignAccess::default(),
                 ),
                 prot: true,
             },
             y: LocStateProt {
                 state: LocationState::new_non_accessed(
-                    Permission::new_reserved_frz(),
+                    Permission::ReservedFrz,
                     IdempotentForeignAccess::default(),
                 ),
                 prot: true,
@@ -845,7 +845,7 @@ fn new_tree(root: BorTag) -> EagerTree {
 }
 
 fn add_child(tree: &mut EagerTree, parent: BorTag, child: BorTag) {
-    add_child_perm(tree, parent, child, Permission::new_frozen());
+    add_child_perm(tree, parent, child, Permission::Frozen);
 }
 
 fn add_child_perm(tree: &mut EagerTree, parent: BorTag, child: BorTag, perm: Permission) {
@@ -962,8 +962,8 @@ fn dead_node_with_incompatible_children_is_retained() {
     // compaction is unsound, so the node is retained for a future pass.
     let mut tree = new_tree(t(10));
     add_child(&mut tree, t(10), t(11));
-    add_child_perm(&mut tree, t(11), t(12), Permission::new_reserved_frz());
-    add_child_perm(&mut tree, t(11), t(13), Permission::new_reserved_frz());
+    add_child_perm(&mut tree, t(11), t(12), Permission::ReservedFrz);
+    add_child_perm(&mut tree, t(11), t(13), Permission::ReservedFrz);
     tree.increment(t(12));
     tree.increment(t(13));
 
@@ -982,8 +982,8 @@ fn retained_tag_is_pruned_once_children_die() {
     add_child(&mut tree, t(10), t(11));
     // `ReservedFrz` children block compaction of the Frozen parent, so it is retained rather
     // than compacted while they are alive.
-    add_child_perm(&mut tree, t(11), t(12), Permission::new_reserved_frz());
-    add_child_perm(&mut tree, t(11), t(13), Permission::new_reserved_frz());
+    add_child_perm(&mut tree, t(11), t(12), Permission::ReservedFrz);
+    add_child_perm(&mut tree, t(11), t(13), Permission::ReservedFrz);
     tree.increment(t(12));
     tree.increment(t(13));
 
