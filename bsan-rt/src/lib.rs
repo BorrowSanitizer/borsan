@@ -115,6 +115,8 @@ impl BorTag {
     /// allocations that have been "exposed" to
     /// pointer to integer conversion.
     const WILDCARD: BorTag = BorTag(2 * Self::STRIDE);
+    /// Has equivalent semantics to omnivalid provenance.
+    const UNKNOWN: BorTag = BorTag(3 * Self::STRIDE);
 
     /// Returns `true` if any of the bits reserved for a slot offset are set.
     /// This should never be the case for a tag that has left shadow memory.

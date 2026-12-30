@@ -84,11 +84,19 @@ static constexpr BorTag kInvalidTag = 1 * kBorTagStride;
 // conversion.
 static constexpr BorTag kWildcardTag = 2 * kBorTagStride;
 
-static constexpr BorTag kFirstConcreteTag = 3 * kBorTagStride;
+// Unknown provenance has the same semantics as
+// omnivalid provenance, but it is also "viral." Any
+// any pointer load that uses unknown provenance will produce
+// a pointer with unknown provenance. This differentiates allocations
+// that we can prove are free of UB, and no longer need to instrument,
+// from those which are unsupported or exposed to uninstrumented code.
+static constexpr BorTag kUnknownTag = 3 * kBorTagStride;
+
+static constexpr BorTag kFirstConcreteTag = 4 * kBorTagStride;
 
 // Every tag >=3 identifies a permission to access a concrete allocation.
 static constexpr bool IsConcrete(BorTag tag) {
-  return tag >= 3 * kBorTagStride;
+  return tag >= kFirstConcreteTag;
 }
 
 // Pointer-level metadata.
@@ -108,6 +116,10 @@ public:
 
   static constexpr Provenance wildcard() {
     return Provenance(kWildcardTag, nullptr);
+  }
+
+  static constexpr Provenance unknown() {
+    return Provenance(kUnknownTag, nullptr);
   }
 
   BlockIndex idx() const { return BlockIndex::MapInv(block_); }

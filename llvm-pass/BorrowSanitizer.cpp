@@ -59,6 +59,7 @@ static const uint64_t kBorTagOffsetMask = kBorTagStride - 1;
 static const uint64_t kOmnivalidTag = 0 * kBorTagStride;
 static const uint64_t kInvalidTag = 1 * kBorTagStride;
 static const uint64_t kWildcardTag = 2 * kBorTagStride;
+static const uint64_t kUnknownTag = 3 * kBorTagStride;
 
 // The number of bytes that can be
 // stored within a TLS array for
@@ -1225,6 +1226,15 @@ Provenance Provenance::invalid(BorrowSanitizer &BS, ElementCount Elems) {
 Provenance Provenance::wildcard(BorrowSanitizer &BS, ElementCount Elems) {
   if (Elems.isScalar()) {
     Value *Tag = ConstantInt::get(BS.IntptrTy, kWildcardTag);
+    Value *InvalidPtr = ConstantPointerNull::get(BS.PtrTy);
+    return Provenance(Tag, InvalidPtr, Elems);
+  }
+  report_fatal_error("Vector provenance is not supported yet");
+}
+
+Provenance Provenance::unknown(BorrowSanitizer &BS, ElementCount Elems) {
+  if (Elems.isScalar()) {
+    Value *Tag = ConstantInt::get(BS.IntptrTy, kUnknownTag);
     Value *InvalidPtr = ConstantPointerNull::get(BS.PtrTy);
     return Provenance(Tag, InvalidPtr, Elems);
   }
