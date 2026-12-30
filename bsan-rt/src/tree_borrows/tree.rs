@@ -34,6 +34,7 @@ use crate::errors::UBResult;
 use crate::helpers::{AllocRange, Size};
 use crate::sanitizer_common::Span;
 use crate::tree_borrows::ProtectorKind;
+use crate::tree_borrows::data_structures::Permissions;
 use crate::*;
 
 #[cfg(all(feature = "lazy", feature = "eager"))] // Ensure one selection
@@ -101,8 +102,6 @@ pub struct EagerTree {
     pub(crate) tag_mapping: UniKeyMap<BorTag>,
     /// All nodes of this tree.
     pub(super) nodes: UniValMap<Node>,
-    /// Associates with each location its state and wildcard access tracking.
-    pub(super) locations: DedupRangeMap<LocationTree>,
     /// Contains both the root of the main tree as well as the roots of the wildcard subtrees.
     ///
     /// If we reborrow a reference which has wildcard provenance, then we do not know where in
@@ -185,6 +184,7 @@ pub struct Node {
     /// It is only ever `Disabled` for a tree root, since the root is initialized to `Unique` by
     /// its own separate mechanism.
     default_initial_perm: Permission,
+    pub perms: Permissions,
     /// The default initial (strongest) idempotent foreign access.
     /// This participates in the invariant for `LocationState::idempotent_foreign_access`
     /// in cases where there is no location state yet. See `foreign_access_skipping.rs`,
@@ -508,7 +508,6 @@ impl EagerTree {
         Self {
             roots: SmallVec::from_slice(&[root_idx]),
             nodes,
-            locations,
             tag_mapping,
             dead_persisting: SmallVec::default(),
             num_protected: 0,
