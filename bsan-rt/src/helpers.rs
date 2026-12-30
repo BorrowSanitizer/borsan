@@ -107,3 +107,9 @@ impl ToUsize for u32 {
         self.try_into().unwrap()
     }
 }
+
+impl ToUsize for usize {
+    fn to_usize(self) -> usize {
+        self
+    }
+}
